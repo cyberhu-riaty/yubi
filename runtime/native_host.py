@@ -586,8 +586,12 @@ class Viewport(NSOpenGLView):
     # 画布比例
     # ------------------------------------------------------------------
     # ---- 让离屏画布的比例跟上视口，否则画面会被"信箱式"留黑边 ----
-    def resize_canvas_for_viewport(self) -> None:
+    def resize_canvas_for_viewport(self, logical_size: tuple[float, float] | None = None) -> bool:
         """离屏画布 = 视口的**原生像素尺寸**（渲染多少就显示多少，1:1 不缩放）。
+
+        logical_size: 布局刚算出的 (宽, 高)，逻辑像素。传了就按它换算，**不要回读
+          bounds()** —— 拖动分隔条时 setFrame_ 之后 bounds 可能还是旧值，画布会晚一拍。
+          不传保持旧行为（直接读当前 bounds）。返回值 = 目标是否真的变了。
 
         ★ 这一版是踩了两个坑之后才定下来的，两个坑都直接是用户报的 bug：
 
@@ -607,7 +611,12 @@ class Viewport(NSOpenGLView):
 
         性能兜底：给一个很宽松的上限（见 `_画布上限`），只防 5K 全屏这种极端情况。
         """
-        size = self.convertRectToBacking_(self.bounds()).size
+        if logical_size is None:
+            size = self.convertRectToBacking_(self.bounds()).size
+        else:
+            logical_width, logical_height = logical_size
+            size = self.convertRectToBacking_(
+                NSMakeRect(0.0, 0.0, float(logical_width), float(logical_height))).size
         width = max(1, int(size.width))
         height = max(1, int(size.height))
         if width <= 1 or height <= 1:
@@ -627,6 +636,8 @@ class Viewport(NSOpenGLView):
         if (width, height) != self._canvas_target:
             self._canvas_target = (width, height)
             self._canvas_rebuild_pending = True
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # 背景：把纯黑换成渐变天空
@@ -955,6 +966,11 @@ class Viewport(NSOpenGLView):
                 else:
                     GL.glBindTexture(GL.GL_TEXTURE_2D, self.texture)
                 if self.frame_generation != self.uploaded_generation:              # 有新画面才重传
+                    # ★ GPU 像素行默认按 4 字节对齐；RGB 图宽 × 3 不是 4 的倍数时
+                    #   glTexImage2D 会把每行按 4 字节 stride 读 → 画面整行错位/拉花
+                    #   （实测拖到 829px 宽 → 画布 1658×1696，就是宽 1658×3=4974 不整除 4）。
+                    #   按字节紧排上传必须显式设 alignment=1。
+                    GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
                     GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGB, image_width, image_height, 0,
                                     GL.GL_RGB, GL.GL_UNSIGNED_BYTE, image.tobytes())
                     self.uploaded_generation = self.frame_generation
@@ -1076,10 +1092,9 @@ class Viewport(NSOpenGLView):
         # 0.8s 不够，残余滚动会把相机推进机械臂（用户看到的"巨大局部"）。
         if host is not None and time.monotonic() - getattr(host, 'splitter_interaction_time', 0.0) < 2.0:
             return
-        # 0.4/0.8 都仍然会进入"机械臂占满画面"的距离。默认适配距离约 1.84，
-        # 1.50 留出整机取景；要近看请用 F/适配或后续专门的聚焦，不靠滚轮钻进去。
+        # 允许用户查看局部，分隔条拖动单独拦截触控板惯性。
         before = float(self.camera.distance)
-        self.camera.distance = max(1.50, min(40.0,
+        self.camera.distance = max(0.10, min(40.0,
                                      self.camera.distance * (1.0 - event.scrollingDeltaY() * 0.014)))
         if abs(self.camera.distance - before) > 0.001:
             record_diagnostic(f'相机滚轮：{before:.2f} -> {self.camera.distance:.2f}')
@@ -1487,7 +1502,7 @@ class ConsolePanel(NSView):
                     if plugin:
                         header += f' · {plugin}'
                     if isinstance(joint, (int, float)) and int(joint) >= 0:
-                        header += f' · J{int(joint)}'
+                        header += f' · J{int(joint) + 1}'
                     text = f"{header}\n  {row.get('文本', '')}"
                     details = str(row.get("细节", "") or "")
                     if details:
@@ -1588,6 +1603,7 @@ class HostApp(NSObject):
         self.splitter_dragging = False
         self.splitter_interaction_time = 0.0
         self._splitter_camera = None
+        self._last_canvas_sync_time = 0.0
         self.current_model_path = env_config.read("YUBI_CURRENT_MODEL")
         self.pending_model_path = None
         self.pending_model_time = 0.0
@@ -1668,12 +1684,12 @@ class HostApp(NSObject):
             return button
 
         add_button("适配", 64, 58, "fitView:")
-        add_button("复位", 126, 58, "resetView:")
-        self.grid_button = add_button("网格开", 188, 58, "toggleGrid:", switch=True)
+        add_button("重置视角", 126, 78, "resetView:")
+        self.grid_button = add_button("网格开", 208, 58, "toggleGrid:", switch=True)
         self.grid_button.setState_(1 if self.viewport.grid_enabled else 0)
 
-        hint = NSTextField.alloc().initWithFrame_(NSMakeRect(260, 8, 292, 16))
-        hint.setStringValue_("左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · R 复位 · F 适配")
+        hint = NSTextField.alloc().initWithFrame_(NSMakeRect(274, 8, 300, 16))
+        hint.setStringValue_("左键旋转 · 右键平移 · 滚轮缩放 · R 重置视角 · F 适配")
         hint.setFont_(NSFont.systemFontOfSize_(10.0))
         hint.setTextColor_(NSColor.colorWithCalibratedWhite_alpha_(0.88, 0.82))
         hint.setDrawsBackground_(False)
@@ -1729,17 +1745,14 @@ class HostApp(NSObject):
 
     def begin_panel_drag(self) -> None:
         self._panel_dragging = True
+        self._last_canvas_sync_time = 0.0
 
     def end_panel_drag(self) -> None:
         self._panel_dragging = False
-        if self.viewport is not None:
-            try:
-                self.viewport.resize_canvas_for_viewport()
-                self.viewport.openGLContext().update()
-                self.viewport.setNeedsDisplay_(True)
-                self.viewport.displayIfNeeded()
-            except Exception:                                         # noqa: BLE001
-                pass
+        if self.window is not None:
+            content = self.window.contentView()
+            self.layout_views(float(content.bounds().size.width),
+                              float(content.bounds().size.height))
 
     def set_panel_height(self, height: float) -> None:
         self._panel_collapsed = False
@@ -1820,6 +1833,7 @@ class HostApp(NSObject):
     def begin_splitter_drag(self) -> None:
         self.splitter_dragging = True
         self.splitter_interaction_time = time.monotonic()
+        self._last_canvas_sync_time = 0.0
         record_diagnostic(f'分栏开始：当前网页宽={self.get_web_width():.0f}')
         v = self.viewport
         if v is None:
@@ -1850,28 +1864,24 @@ class HostApp(NSObject):
             try:
                 center, distance, azimuth, elevation = self._splitter_camera
                 v.camera.lookat[:] = center
-                v.camera.distance = max(1.50, float(distance))
+                v.camera.distance = float(distance)
                 v.camera.azimuth = azimuth
                 v.camera.elevation = elevation
                 v.request_render()
             except Exception:                                     # noqa: BLE001
                 pass
-        if v.camera is not None:
-            try:
-                if float(v.camera.distance) < 1.50:
-                    record_diagnostic(f'相机兜底：{float(v.camera.distance):.2f} -> 1.50')
-                    v.camera.distance = 1.50
-                    v.request_render()
-            except Exception:                                     # noqa: BLE001
-                pass
         self._splitter_camera = None
+        # 松手后按最终布局做一次无节流的同步（含 request_render），
+        # 不再依赖刚 setFrame_ 之后回读 bounds()。
+        if self.window is not None:
+            content = self.window.contentView()
+            self.layout_views(float(content.bounds().size.width),
+                              float(content.bounds().size.height))
         record_diagnostic(f'分栏结束：网页宽={self.get_web_width():.0f} 画布目标={v._canvas_target}')
-        # 拖动期间故意不重建渲染器；松手后再按最终尺寸重建一次。
         try:
             v.openGLContext().update()
         except Exception:                                         # noqa: BLE001
             pass
-        v.resize_canvas_for_viewport()
         v.setNeedsDisplay_(True)
         v.displayIfNeeded()
 
@@ -1900,6 +1910,23 @@ class HostApp(NSObject):
         self.requested_web_width = max(float(MIN_WEB_WIDTH),
                               min(float(width), total_width - float(MIN_VIEWPORT_WIDTH)))
         self.layout_views(total_width, height)
+
+    def _sync_viewport_canvas(self, viewport_width: float, top_height: float) -> None:
+        """把当前布局算出的 3D 尺寸同步给离屏画布。
+
+        拖动分隔条 / 工程面板时不能每移动一个像素就重建 MuJoCo 渲染器，但也不能
+        整段停住：按约 12 Hz 限频更新目标并唤醒渲染线程，松手后再走无节流的
+        最终一次。目标尺寸必须用布局刚算出的数字，不要在 setFrame_ 后回读 bounds()。
+        """
+        v = self.viewport
+        if v is None:
+            return
+        now = time.monotonic()
+        if (self.splitter_dragging or self._panel_dragging) and now - self._last_canvas_sync_time < 0.08:
+            return
+        self._last_canvas_sync_time = now
+        if v.resize_canvas_for_viewport((viewport_width, top_height)):
+            v.request_render()
 
     def layout_views(self, width: float, height: float) -> None:
         """按当前窗口尺寸排 Web / 3D / 分隔条 / 工具条。"""
@@ -1942,11 +1969,11 @@ class HostApp(NSObject):
             if panel_height > 0:
                 self.engineering_panel.layout_panel(viewport_width, panel_height)
         self._sync_panel_events()
-        # 拖动分隔条时先不重建 MuJoCo 渲染器：老画面按新比例等比铺开即可，
-        # 松手后由 结束_分栏拖动() 统一重建。这样既不会每拖一像素重建一次，
-        # 也避开"渲染器重建/旧纹理同帧"导致的画面异常。
-        if not self.splitter_dragging and not self._panel_dragging:
-            self.viewport.resize_canvas_for_viewport()
+        # 拖动时不逐像素重建 MuJoCo 渲染器，但也不能整段停住：按约 12 Hz
+        # 限频把布局尺寸同步到画布并唤醒渲染；松手后走无节流的最终一次。
+        # （旧版拖动期间完全跳过，松手时又回读还没刷新的 bounds，实测画布会
+        #   停在旧尺寸，要等下一次拖动才补上一次的尺寸。）
+        self._sync_viewport_canvas(viewport_width, top_height)
         # ★ NSOpenGLView 的 drawable 不会自动跟着 setFrame_ 立刻换尺寸。
         #   不 update 就直接 glViewport 到新尺寸，会把旧 drawable 的一部分放大/裁切
         #   （用户拖动分隔条时看到的"机械臂突然顶到脸上"就是这个）。
@@ -2084,7 +2111,7 @@ class HostApp(NSObject):
         print(f'  界面   : {parameters.url}（我们窗口里的 WKWebView，不是外部浏览器）', flush=True)
         if self.viewport:
             print("  操作   : 左键拖动=转视角 ／ 右键拖动=平移 ／ 滚轮=缩放 ／ "
-                  "R=复位 ／ F=适配 ／ G=网格 ／ 双击=适配", flush=True)
+                  "R=重置视角 ／ F=适配 ／ G=网格 ／ 双击=适配", flush=True)
         print("=" * 80, flush=True)
 
     # ---- resize：按比例重排（通知触发，不是 delegate）----
@@ -2141,12 +2168,10 @@ class HostApp(NSObject):
                     self.previous_state = state
                     self.viewport.sync_state(state)
                     self.viewport.request_render()
-                self.viewport.setNeedsDisplay_(True)
-                # 防御相机被旧版本/漏出的滚轮推进到机械臂内部；正常缩放最低 0.8。
-                if self.viewport.camera is not None and float(self.viewport.camera.distance) < 1.50:
-                    record_diagnostic(f'相机每帧兜底：{float(self.viewport.camera.distance):.2f} -> 1.50')
-                    self.viewport.camera.distance = 1.50
-                    self.viewport.request_render()
+                # 按需刷新：只有渲染线程产出**新画面**时才要求 AppKit 重绘。
+                # 暂停且没有相机/高亮/缩放变化时，不再每帧重复提交同一个纹理。
+                if self.viewport.frame_generation != self.viewport.uploaded_generation:
+                    self.viewport.setNeedsDisplay_(True)
                 # 关节高亮：进程内共享状态，10 Hz 轮询足够；过期自动消失。
                 if _highlight_bridge is not None and self.main_thread_frames % 6 == 0:
                     try:
@@ -2166,7 +2191,7 @@ class HostApp(NSObject):
                         if self.viewport_legend is not None:
                             step = float(self.viewport._grid[0])
                             highlight = self.viewport.highlighted_joint
-                            suffix = f' · 高亮 J{int(highlight)}' if highlight is not None else ""
+                            suffix = f' · 高亮 J{int(highlight) + 1}' if highlight is not None else ""
                             self.viewport_legend.setStringValue_(
                                 f'X 红 · Y 绿 · Z 蓝 · 网格 {step:g}m（粗线 {step * 5:g}m）{suffix}')
                     except Exception:                                     # noqa: BLE001

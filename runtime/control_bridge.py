@@ -9,6 +9,7 @@ import numpy as np
 
 from official_api import messages
 from ui_bridge import PanelTargetMessage
+from trajectory_runtime import clear_reference, publish_active_target
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +69,7 @@ class ControlTargetApplier:
         new_model = getattr(event, "model", None)
         new_data = getattr(event, "data", None)
         model_changed = self._model is not new_model
+        old_data = self._data
         self._model, self._data = new_model, new_data
         if new_data is None:
             self._target = np.zeros(0, dtype=float)
@@ -78,16 +80,27 @@ class ControlTargetApplier:
             self._target = np.asarray(new_data.qpos, dtype=float).copy()
             self._source = "当前位置"
         self._note = "没有关节可控制" if nq == 0 else "目标已就绪"
+        if old_data is not None and old_data is not new_data:
+            clear_reference(old_data)
+        if new_data is not None and self._target.size:
+            publish_active_target(new_data, self._target, self._source)
         if nq:
             self._forward(self._target.copy())
 
     @messages.handler
     def receive_target(self, command: ControlTargetCommand) -> bool:
+        return self._accept_target(getattr(command, "target", []), "手动输入")
+
+    def accept_target(self, target, source: str = "手动输入") -> bool:
+        """Accept a target from either a GUI command or a registered experiment."""
+        return self._accept_target(target, source)
+
+    def _accept_target(self, target, source: str) -> bool:
         if self._data is None or self._model is None:
             self._note = "目标未应用：没有模型"
             return False
         try:
-            target = np.asarray(getattr(command, "target", []), dtype=float).reshape(-1)
+            target = np.asarray(target, dtype=float).reshape(-1)
         except Exception:                                             # noqa: BLE001
             self._note = "目标未应用：请输入数值"
             return False
@@ -100,8 +113,12 @@ class ControlTargetApplier:
             self._note = "目标未应用：包含非有限数值"
             return False
         self._target = target.copy()
-        self._source = "手动输入"
+        self._source = str(source or "手动输入")
         self._note = "目标已发送给当前控制算法"
+        # A manual/programmatic target replaces any old trajectory reference;
+        # the live chart and recorder must both see this same active target.
+        clear_reference(self._data)
+        publish_active_target(self._data, self._target, self._source)
         self._forward(self._target.copy())
         print(f"【控制目标】已应用 {nq} 个关节目标", flush=True)
         return False
@@ -126,6 +143,8 @@ class ControlTargetApplier:
         self._source = "当前位置"
         self._note = "目标已随 Reset 恢复为当前位置"
         if self._target.size:
+            clear_reference(self._data)
+            publish_active_target(self._data, self._target, self._source)
             self._forward(self._target.copy())
 
 

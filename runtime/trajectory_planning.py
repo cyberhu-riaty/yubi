@@ -32,6 +32,7 @@ import numpy as np
 
 # 数值容差：这些值决定了"算不算贴边"，写在明处便于复核
 CURVATURE_EPSILON = 1e-9          # |q'(s)| 小于它就当该关节不参与这一步的限位换算
+POSITION_TOLERANCE = 1e-9         # rad（或 m）；只吸收浮点舍入，不放宽真实越界
 
 # 加速度预算怎么在两处之间分账：
 #   qdd_i = q_i''·sd²  +  q_i'·sdd
@@ -64,6 +65,10 @@ class TrajectoryLimits:
     vlim: np.ndarray          # (n,) 关节速度上限 rad/s
     alim: np.ndarray          # (n,) 关节加速度上限 rad/s²
     jlim: np.ndarray          # (n,) 关节加加速度上限 rad/s³
+    # 可选的位置边界（由调用方从 MjModel 按 qpos 地址建立）。连续关节的对应
+    # 分量是 ±inf；只有有限位关节才真正参与判定。
+    qmin: np.ndarray | None = None
+    qmax: np.ndarray | None = None
 
     def __post_init__(self):
         for name in ("vlim", "alim", "jlim"):
@@ -71,6 +76,44 @@ class TrajectoryLimits:
             if value.size == 0 or not np.all(np.isfinite(value)) or np.any(value <= 0):
                 raise ValueError(f"{name} 必须是全为正的有限数组")
             setattr(self, name, value)
+        if (self.qmin is None) != (self.qmax is None):
+            raise ValueError("qmin 与 qmax 必须同时给出")
+        if self.qmin is not None:
+            self.qmin = np.asarray(self.qmin, dtype=float).ravel()
+            self.qmax = np.asarray(self.qmax, dtype=float).ravel()
+            if self.qmin.size != self.vlim.size or self.qmax.size != self.vlim.size:
+                raise ValueError("位置边界长度必须与关节速度限值一致")
+            if np.any(self.qmin > self.qmax):
+                raise ValueError("qmin 不能大于 qmax")
+
+
+def position_bound_violation(samples: np.ndarray, limits: TrajectoryLimits) -> str:
+    """返回第一处关节位置越界的说明；没有越界返回空串。
+
+    这里检查的是**实际要执行的** qpos 序列，而不是只检查原始端点。
+    角度展开、平滑和样条插值都会在调用链的后续阶段改变路径；每一阶段都用
+    同一套 qpos 地址边界复核，才能拦住“端点合法、中间越界”的情况。
+    """
+    if limits.qmin is None or limits.qmax is None:
+        return ""
+    values = np.asarray(samples, dtype=float)
+    if values.ndim == 1:
+        values = values.reshape(1, -1)
+    if values.ndim != 2 or values.shape[1] != limits.qmin.size:
+        return f"关节位置维度 {values.shape} 与边界 {limits.qmin.size} 不一致"
+    below = values < (limits.qmin[None, :] - POSITION_TOLERANCE)
+    above = values > (limits.qmax[None, :] + POSITION_TOLERANCE)
+    bad = below | above
+    if not np.any(bad):
+        return ""
+    sample_index, joint_index = np.argwhere(bad)[0]
+    value = float(values[sample_index, joint_index])
+    low = float(limits.qmin[joint_index])
+    high = float(limits.qmax[joint_index])
+    side = "低于下限" if value < low else "超过上限"
+    limit = low if value < low else high
+    return (f"关节 J{joint_index + 1} 在轨迹第 {sample_index} 个采样点位置 "
+            f"{value:.6g} rad {side} {limit:.6g} rad")
 
 
 @dataclasses.dataclass
@@ -337,9 +380,19 @@ def _plan_once(waypoints, limits: TrajectoryLimits, options: PlannerOptions | No
 
     report = PlanningReport(dof=dof, waypoint_count=original_waypoints.shape[0])
 
+    # [0] 原始输入先检查：无效的端点不应被后续的角度展开"修正"成合法值。
+    violation = position_bound_violation(original_waypoints, limits)
+    if violation:
+        report.reason = violation
+        return report
+
     # [1] 去重 + 展开角
     W = unwrap_angles(deduplicate_waypoints(original_waypoints))
     report.waypoint_count = int(W.shape[0])
+    violation = position_bound_violation(W, limits)
+    if violation:
+        report.reason = violation
+        return report
 
     # [2] 平滑 + 偏差校验（LE 缺陷 ⑤：平滑后必须回算偏差）
     if settings.smoothing_iterations > 0:
@@ -351,6 +404,10 @@ def _plan_once(waypoints, limits: TrajectoryLimits, options: PlannerOptions | No
                 f"平滑后偏离原始航点 {deviation:.4f} rad，超过容差 {settings.deviation_tolerance:.4f} rad"
                 f"（调小平滑轮数/系数，或放宽容差）")
         W = smoothed_waypoints
+        violation = position_bound_violation(W, limits)
+        if violation:
+            report.reason = violation
+            return report
 
     # [3] 弧长参数化
     ss, grid_waypoints, total_length = arc_length_parameterize(W, settings.grid_size)
@@ -412,6 +469,12 @@ def _plan_once(waypoints, limits: TrajectoryLimits, options: PlannerOptions | No
 
     # [8] 链式法则出 q/qd/qdd
     q = spline(ss)
+    # 插值后的整条轨迹也必须留在同一份位置边界内。失败时不发布任何 q/qd/qdd，
+    # 调用方据此清除可执行状态，旧轨迹也就不能被执行。
+    violation = position_bound_violation(q, limits)
+    if violation:
+        report.reason = violation
+        return report
     qd = dq * sd[:, None]
     qdd = dq2 * (sd ** 2)[:, None] + dq * sdd[:, None]
     report.t, report.s, report.sd, report.q, report.qd, report.qdd = t, ss, sd, q, qd, qdd

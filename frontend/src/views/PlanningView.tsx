@@ -10,16 +10,22 @@
  * ★ 关于 jerk：本版**只校验不整形**。收紧 jerk 限会让它判失败而不是变慢，
  *   界面上这句话必须写出来，不能让用户以为它做了 S 曲线。
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CollapsibleSection } from "../components/CollapsibleSection";
 import { Tag } from "../components/Badge";
 import { Button } from "../components/Button";
 import { ValueTable, type ValueRow } from "../components/DataTable";
-import { useRef } from "react";
+import { PathValue } from "../components/PathValue";
 import { commands, useStore } from "../data/store";
 import { parseWaypointText, type WaypointParseResult } from "../data/waypoint_file";
 import { finishCommand, recordCommandStart } from "../data/logs";
 import { useTranslation } from "./i18n";
+
+function sameLimitAcrossJoints(values?: number[]): string {
+  if (!values?.length) return "";
+  if (!Number.isFinite(values[0]) || values.some((v) => Math.abs(v - values[0]) > 1e-9)) return "";
+  return String(values[0]);
+}
 
 export function PlanningView() {
   const t = useTranslation();
@@ -37,12 +43,62 @@ export function PlanningView() {
   );
   const [velocityLimit, setVelocityLimit] = useState("");
   const [accelerationLimit, setAccelerationLimit] = useState("");
+  const [jerkLimit, setJerkLimit] = useState("");
+  const [draftChanged, setDraftChanged] = useState(false);
   const fileInput = useRef<HTMLInputElement | null>(null);
+  const hydrated = useRef(false);
   const canSend = connection === "connected";
+
+  // A remounted view can restore explicit uniform limits from the most recent
+  // confirmed result. This keeps "replan" from silently dropping constraints
+  // just because the user changed task pages in between.
+  useEffect(() => {
+    if (hydrated.current || !planning?.velocity_limits?.length) return;
+    hydrated.current = true;
+    setVelocityLimit(sameLimitAcrossJoints(planning.velocity_limits));
+    setAccelerationLimit(sameLimitAcrossJoints(planning.acceleration_limits));
+    setJerkLimit(sameLimitAcrossJoints(planning.jerk_limits));
+  }, [planning]);
+
+  /** Parse one scalar limit. Empty is the only value that means "use default". */
+  const readLimit = (text: string) => {
+    const raw = text.trim();
+    if (!raw) return { value: undefined as number | undefined, error: "" };
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0
+      ? { value, error: "" }
+      : { value: undefined as number | undefined, error: t("规划.限值非法") };
+  };
+  const readVelocity = readLimit(velocityLimit);
+  const readAcceleration = readLimit(accelerationLimit);
+  const readJerk = readLimit(jerkLimit);
+  const limitErrors = [readVelocity.error, readAcceleration.error, readJerk.error];
+  const limitsValid = limitErrors.every((error) => !error);
+
+  /** Build full per-joint arrays only for fields where the user supplied a value. */
+  const limitPayload = () => {
+    const dof = planning?.dof || model?.dof || 0;
+    const result: {
+      velocity_limits?: number[];
+      acceleration_limits?: number[];
+      jerk_limits?: number[];
+    } = {};
+    if (dof > 0 && readVelocity.value !== undefined) {
+      result.velocity_limits = Array.from({ length: dof }, () => readVelocity.value!);
+    }
+    if (dof > 0 && readAcceleration.value !== undefined) {
+      result.acceleration_limits = Array.from({ length: dof }, () => readAcceleration.value!);
+    }
+    if (dof > 0 && readJerk.value !== undefined) {
+      result.jerk_limits = Array.from({ length: dof }, () => readJerk.value!);
+    }
+    return result;
+  };
 
   /** 选文件 → 解析 → 直接把航点送去规划（不落盘、不占权限面） */
   const readFile = async (file: File | undefined) => {
     if (!file) return;
+    if (!limitsValid) return;
     setBusy(true);
     try {
       const text = await file.text();
@@ -50,22 +106,15 @@ export function PlanningView() {
       setImportData(result);
       if (!result.error) {
         const startedAt = recordCommandStart();
-        finishCommand("command.planning",
-          await commands.planTrajectory(result.waypoints.map((joint) => ({ q: joint }))), startedAt);
+        const receipt = await commands.planTrajectory(
+          result.waypoints.map((joint) => ({ q: joint })), limitPayload());
+        finishCommand("command.planning", receipt, startedAt);
+        setDraftChanged(false);
       }
     } finally {
       setBusy(false);
       if (fileInput.current) fileInput.current.value = "";
     }
-  };
-
-  /** 把输入框里的单一数值铺成"每个关节一个"的上限；空/非法 → undefined（用默认） */
-  const numbers = (text: string) => {
-    const value = Number(text);
-    const dof = planning?.dof || model?.dof || 0;
-    return text.trim() && Number.isFinite(value) && value > 0 && dof > 0
-      ? Array.from({ length: dof }, () => value)
-      : undefined;
   };
 
   /** 解析「每行 x y z」的笛卡尔航点文本 —— 报错带行号，不静默丢 */
@@ -86,6 +135,7 @@ export function PlanningView() {
   };
 
   const runCartesian = async () => {
+    if (!limitsValid) return;
     const { points: points, problems: problems } = parseCartesianText(cartesianText);
     if (problems) {
       setImportData({ waypoints: [], rowCount: 0, columnCount: 0, skipped: 0, error: problems });
@@ -99,37 +149,37 @@ export function PlanningView() {
         "command.planning",
         await commands.planCartesian(
           points.map((xyz) => ({ xyz })),
-          {
-            velocity_limits: numbers(velocityLimit),
-            acceleration_limits: numbers(accelerationLimit),
-          },
+          limitPayload(),
         ),
         startedAt,
       );
+      setDraftChanged(false);
     } finally {
       setBusy(false);
     }
   };
 
   const run = async (action: "记录航点" | "清空航点" | "规划") => {
+    if (action === "规划" && !limitsValid) return;
     setBusy(true);
     try {
       const startedAt = recordCommandStart();
       const r =
         action === "记录航点" ? await commands.recordWaypoint()
         : action === "清空航点" ? await commands.clearWaypoints()
-        : await commands.planTrajectory(undefined, {
-            velocity_limits: numbers(velocityLimit),
-            acceleration_limits: numbers(accelerationLimit),
-          });
+        : await commands.planTrajectory(undefined, limitPayload());
       finishCommand("command.planning", r, startedAt, { module: "规划" });
+      if (action === "规划") setDraftChanged(false);
     } finally {
       setBusy(false);
     }
   };
 
   const succeeded = planning?.status === "completed";
-  const executing = planning?.execution_status === "running";
+  const executionStatus = planning?.execution_status ?? "idle";
+  const executing = executionStatus === "running";
+  const executionArmed = executing || executionStatus === "ready";
+  const stale = succeeded && draftChanged;
   const planningBusy = planning?.status === "planning";
   const waypointCount = planning?.waypoint_count ?? 0;
 
@@ -188,7 +238,8 @@ export function PlanningView() {
       <CollapsibleSection
         title={t("步骤.规划")}
         badge={
-          succeeded ? <Tag tone="success">{`${planning?.duration_s?.toFixed(2) ?? "?"}s`}</Tag>
+          stale ? <Tag tone="notice">{t("规划.已过期")}</Tag>
+          : succeeded ? <Tag tone="success">{`${planning?.duration_s?.toFixed(2) ?? "?"}s`}</Tag>
           : failed ? <Tag tone="error">{t("规划.失败")}</Tag>
           : planningBusy ? <Tag tone="emphasis">{t("规划.规划中")}</Tag>
           : waypointCount > 0 ? <Tag>{t("规划.航点计数", { count: waypointCount })}</Tag>
@@ -204,25 +255,47 @@ export function PlanningView() {
             <input
               className="parameter-input w-[62px]"
               value={velocityLimit}
-              onChange={(e) => setVelocityLimit(e.target.value)}
+              onChange={(e) => { setVelocityLimit(e.target.value); setDraftChanged(true); }}
               placeholder={t("规划.自动")}
               inputMode="decimal"
+              aria-label={t("规划.速度上限")}
+              aria-invalid={!!readVelocity.error}
+              title={`${t("规划.速度上限")} rad/s`}
             />
+            <span className="text-dim">rad/s</span>
           </label>
           <label className="flex items-center gap-1 text-[0.8em]">
             <span className="text-dim">{t("规划.加速度上限")}</span>
             <input
               className="parameter-input w-[62px]"
               value={accelerationLimit}
-              onChange={(e) => setAccelerationLimit(e.target.value)}
+              onChange={(e) => { setAccelerationLimit(e.target.value); setDraftChanged(true); }}
               placeholder={t("规划.自动")}
               inputMode="decimal"
+              aria-label={t("规划.加速度上限")}
+              aria-invalid={!!readAcceleration.error}
+              title={`${t("规划.加速度上限")} rad/s²`}
             />
+            <span className="text-dim">rad/s²</span>
+          </label>
+          <label className="flex items-center gap-1 text-[0.8em]">
+            <span className="text-dim">{t("规划.加加速度上限")}</span>
+            <input
+              className="parameter-input w-[62px]"
+              value={jerkLimit}
+              onChange={(e) => { setJerkLimit(e.target.value); setDraftChanged(true); }}
+              placeholder={t("规划.自动")}
+              inputMode="decimal"
+              aria-label={t("规划.加加速度上限")}
+              aria-invalid={!!readJerk.error}
+              title={`${t("规划.加加速度上限")} rad/s³`}
+            />
+            <span className="text-dim">rad/s³</span>
           </label>
           <Button
             variant="primary"
             size="small"
-            disabled={busy || !canSend || planningBusy || waypointCount < 2}
+            disabled={busy || !canSend || planningBusy || waypointCount < 2 || !limitsValid}
             title={waypointCount < 2 ? t("规划.需要航点") : undefined}
             onPress={() => void run("规划")}
           >
@@ -231,8 +304,8 @@ export function PlanningView() {
           <Button variant="secondary" size="small" disabled={busy || !canSend || waypointCount === 0} onPress={() => void run("清空航点")}>
             {t("规划.清空")}
           </Button>
-          {succeeded ? (
-            executing ? (
+          {succeeded && !stale ? (
+            executionArmed ? (
               <Button variant="secondary" size="small" disabled={busy || !canSend} onPress={() => void execute(false)}>
                 {t("规划.停止")}
               </Button>
@@ -249,7 +322,7 @@ export function PlanningView() {
             className="hidden"
             onChange={(e) => void readFile(e.target.files?.[0])}
           />
-          <Button variant="secondary" size="small" disabled={busy} title={t("规划.文件说明")} onPress={() => fileInput.current?.click()}>
+          <Button variant="secondary" size="small" disabled={busy || !limitsValid} title={t("规划.文件说明")} onPress={() => fileInput.current?.click()}>
             {t("规划.导入")}
           </Button>
           {planning?.waypoint_count ? (
@@ -259,6 +332,16 @@ export function PlanningView() {
 
         {!succeeded && waypointCount < 2 ? (
           <p className="mt-1.5 text-[0.82em] text-dim">{t("规划.需要航点")}</p>
+        ) : null}
+        {!limitsValid ? (
+          <p className="mt-1.5 text-[0.82em]" style={{ color: "var(--danger)" }} role="alert">
+            {t("规划.限值非法")}
+          </p>
+        ) : null}
+        {stale ? (
+          <p className="mt-1.5 text-[0.82em]" style={{ color: "var(--warn)" }} role="status">
+            {t("规划.已过期说明")}
+          </p>
         ) : null}
 
         <details className="mt-2">
@@ -273,7 +356,7 @@ export function PlanningView() {
             aria-label={t("规划.笛卡尔")}
           />
           <div className="mt-1">
-            <Button variant="secondary" size="small" disabled={busy} onPress={() => void runCartesian()}>
+            <Button variant="secondary" size="small" disabled={busy || !limitsValid} onPress={() => void runCartesian()}>
               {t("规划.笛卡尔.算")}
             </Button>
           </div>
@@ -301,6 +384,9 @@ export function PlanningView() {
           <div className="mt-2 text-[0.85em]" style={{ color: "var(--warn)" }}>
             {planning.reason}
           </div>
+        ) : null}
+        {planning?.notice ? (
+          <div className="mt-2 text-[0.85em] text-dim" role="status">{planning.notice}</div>
         ) : null}
 
         {planning?.bottleneck_joint !== undefined && planning.bottleneck_joint >= 0 ? (
@@ -342,14 +428,16 @@ export function PlanningView() {
             ) : null}
 
             {planning.output_path ? (
-              <div className="mt-1 text-[0.82em]">
-                <span className="text-dim">{t("规划.存盘")}：</span>
-                <span className="monospace break-all">{planning.output_path}</span>
+              <div className="mt-1 flex items-baseline justify-between gap-2 text-[0.82em]">
+                <span className="flex-none whitespace-nowrap text-dim">{t("规划.存盘")}</span>
+                <PathValue path={planning.output_path} />
               </div>
             ) : null}
-            {executing ? (
+            {executionArmed ? (
               <div className="mt-1 flex items-center gap-2 text-[0.82em]">
-                <span className="text-dim">{t("规划.执行进度")}</span>
+                <span className="text-dim">
+                  {executionStatus === "ready" ? t("规划.已准备等待") : t("规划.执行进度")}
+                </span>
                 <span className="monospace">{`${((planning.execution_progress ?? 0) * 100).toFixed(0)}%`}</span>
               </div>
             ) : null}

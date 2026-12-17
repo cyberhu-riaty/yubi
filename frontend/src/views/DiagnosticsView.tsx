@@ -86,17 +86,34 @@ export function DiagnosticsView() {
         {report?.items?.length ? (
           <ul className="mt-2 space-y-0.5">
             {report.items.map((x) => (
-              <li key={x.name} className="flex items-baseline gap-1.5 text-[0.85em]">
-                <span style={{ flex: "none", color: x.passed ? "var(--ok)" : "var(--danger)" }}>
-                  {x.passed ? "✓" : "✗"}
-                </span>
-                <span className="w-[76px] flex-none">{x.name}</span>
-                <span className="min-w-0 flex-1 truncate text-dim monospace" title={x.description}>
-                  {x.description}
-                </span>
-                <span className="w-[46px] flex-none text-right text-dim monospace">
-                  {x.seconds === undefined ? "" : `${x.seconds.toFixed(2)}s`}
-                </span>
+              <li key={x.name} className="text-[0.85em]">
+                <div className="flex items-baseline gap-1.5">
+                  <span style={{ flex: "none", color: x.passed ? "var(--ok)" : "var(--danger)" }}>
+                    {x.passed ? "✓" : "✗"}
+                  </span>
+                  <span className="w-[76px] flex-none">{x.name}</span>
+                  <span className="min-w-0 flex-1 truncate text-dim monospace" title={x.description}>
+                    {x.description}
+                  </span>
+                  <span className="w-[46px] flex-none text-right text-dim monospace">
+                    {x.seconds === undefined ? "" : `${x.seconds.toFixed(2)}s`}
+                  </span>
+                </div>
+                {!x.passed && (x.details || x.command) ? (
+                  <details className="ml-6 mt-0.5 text-[0.95em] text-dim">
+                    <summary>{t("诊断.查看失败")}</summary>
+                    {x.details ? (
+                      <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded border p-1.5 monospace text-[0.9em]"
+                           style={{ borderColor: "var(--border)" }}>{x.details}</pre>
+                    ) : null}
+                    {x.command ? (
+                      <div className="mt-1 break-all">
+                        <span>{t("诊断.复现命令")}：</span>
+                        <code className="monospace">{x.command}</code>
+                      </div>
+                    ) : null}
+                  </details>
+                ) : null}
               </li>
             ))}
           </ul>

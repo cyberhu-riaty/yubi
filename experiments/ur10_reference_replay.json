@@ -1,7 +1,7 @@
 {
   "key": "ur10_reference_replay",
-  "name": "UR10 参考实验回放对比",
-  "description": "按处理后的实机参考 q/dq 回放 3D 运动，并在验证页显示六关节实测电流/估算力矩、模型无摩擦/含摩擦预测与 UR 目标力矩。这是离线回放，不是实时采集，也不是正向控制复现。",
+  "name": "UR10 参考实验对比",
+  "description": "按实机参考 q/dq 同步回放 3D 和所选关节的力矩、电流、模型残差曲线；支持运动学参数、参考存档/模型重算和原始采样结果保存。",
   "model": "ur10/models/ur10_extfric.xml",
   "project": "ur10_reference_replay",
   "preprocessors": ["reference_replay_player"],
@@ -15,5 +15,5 @@
   "initial_state": {"type": "keyframe_or_qpos0", "keyframe": "home"},
   "stop_condition": {"type": "simulation_time", "seconds": 9.2},
   "recording": {"enabled": true, "frequency_hz": 100},
-  "result": {"directory": "输出/UR10参考回放", "files": ["states.csv", "metrics.json", "experiment.json"]}
+  "result": {"directory": "输出/UR10参考回放", "files": ["python图像/", "CSV数据/", "MAT数据/", "配置快照/", "运行配置与校验.json", "误差指标.json"]}
 }

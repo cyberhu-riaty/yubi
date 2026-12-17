@@ -4,6 +4,10 @@
  */
 const statuses = ["idle", "loading", "ready", "running", "paused", "completed", "error"] as const;
 const compensationStates = ["unavailable", "disabled", "enabled"] as const;
+const sourceKinds = ["project", "experiment", "reference_playback"] as const;
+
+/** Which backend path produced a sample; UR10 replay is never a project run. */
+export type TrackingSourceKind = typeof sourceKinds[number];
 
 function vector(value: unknown, size: number): (number | null)[] | null {
   if (!Array.isArray(value) || value.length !== size) return null;
@@ -20,10 +24,21 @@ function sample(raw: Record<string, unknown>, size: number) {
   const actuatorTorqueNm = vector(raw.actuator_torque_nm, size);
   const compensationTorqueNm = raw.compensation_torque_nm === null ? null : vector(raw.compensation_torque_nm, size);
   if (!positionRad || !referenceRad || !velocityRadS || !errorRad || !actuatorTorqueNm) return null;
+  const simulationTimeS = typeof raw.simulation_time_s === "number"
+    && Number.isFinite(raw.simulation_time_s) && raw.simulation_time_s >= 0
+    ? raw.simulation_time_s : null;
+  const source = typeof raw.source === "string"
+    && (sourceKinds as readonly string[]).includes(raw.source)
+    ? raw.source as TrackingSourceKind : null;
+  // Raw actuator input: actuator order, not necessarily torque.  Optional so
+  // older backends that only send actuator_torque_nm still decode.
+  const controlInput = Array.isArray(raw.control_input)
+    ? raw.control_input.map((v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : null)
+    : null;
   return {
     index: raw.sample_index,
-    value: { elapsedS: raw.elapsed_s, positionRad, referenceRad, velocityRadS,
-      errorRad, actuatorTorqueNm, compensationTorqueNm },
+    value: { elapsedS: raw.elapsed_s, simulationTimeS, source, positionRad, referenceRad, velocityRadS,
+      errorRad, actuatorTorqueNm, compensationTorqueNm, controlInput },
   };
 }
 
@@ -41,25 +56,35 @@ export interface TrackingHistory {
   compensationState: typeof compensationStates[number];
   lastSampleIndex: number;
   receivedAtMs: number | null;
+  /** Source of the last decoded sample (project / experiment / reference_playback). */
+  sourceKind: TrackingSourceKind | null;
 }
 
 export function emptyTrackingHistory(): TrackingHistory {
   return { runId: "", experimentName: "", modelName: "", status: "idle", jointNames: [], samples: [],
-    elapsedS: 0, durationS: null, compensationState: "unavailable", lastSampleIndex: 0, receivedAtMs: null };
+    elapsedS: 0, durationS: null, compensationState: "unavailable", lastSampleIndex: 0,
+    receivedAtMs: null, sourceKind: null };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Reject malformed metadata as a whole; retain nulls for unavailable readings. */
-export function receiveTracking(previous: TrackingHistory, raw: Record<string, unknown>, nowMs: number): TrackingHistory {
+/**
+ * Reject malformed metadata as a whole; retain nulls for unavailable readings.
+ *
+ * Pass `allowedRunId` while a reset/replay/model switch is in flight to reject
+ * late frames from the previous run (A's store owns that switch barrier).
+ */
+export function receiveTracking(previous: TrackingHistory, raw: Record<string, unknown>, nowMs: number,
+  allowedRunId?: string | null): TrackingHistory {
   if (typeof raw.run_id !== "string" || !raw.run_id
       || !Array.isArray(raw.joint_names) || !raw.joint_names.every((n: unknown) => typeof n === "string")
       || !statuses.includes(raw.status as typeof statuses[number])
       || !compensationStates.includes(raw.compensation_state as typeof compensationStates[number])
       || typeof raw.elapsed_s !== "number" || !Number.isFinite(raw.elapsed_s) || raw.elapsed_s < 0
       || !Array.isArray(raw.samples)) return previous;
+  if (allowedRunId != null && raw.run_id !== allowedRunId) return previous;
   const names = raw.joint_names as string[];
   const sameRun = previous.runId === raw.run_id;
   if (sameRun && (raw.elapsed_s + 1e-9 < previous.elapsedS
@@ -69,22 +94,40 @@ export function receiveTracking(previous: TrackingHistory, raw: Record<string, u
   let samples = sameRun ? previous.samples : [];
   const additions: DisplaySample[] = [];
   let lastTime = samples.length ? samples[samples.length - 1].elapsedS : -1;
+  // Keep the valid absolute time monotonic inside one run too.  Legacy
+  // samples without simulation_time_s remain acceptable; a new run starts
+  // with the previous run's values (and history) discarded.
+  let lastSimulationTime: number | null = null;
+  if (sameRun) {
+    for (let index = samples.length - 1; index >= 0; index -= 1) {
+      const value = samples[index].simulationTimeS;
+      if (typeof value === "number" && Number.isFinite(value)) {
+        lastSimulationTime = value;
+        break;
+      }
+    }
+  }
   for (const item of raw.samples) {
     if (!isRecord(item)) continue;
     const decoded = sample(item, names.length);
     if (!decoded || decoded.index <= lastIndex || decoded.value.elapsedS <= lastTime
         || decoded.value.elapsedS > raw.elapsed_s + 1e-9) continue;
+    const simulationTime = decoded.value.simulationTimeS;
+    if (simulationTime !== null && lastSimulationTime !== null
+        && simulationTime <= lastSimulationTime) continue;
     if (lastIndex && decoded.index > lastIndex + 1 && lastTime >= 0) {
       // An explicit missing marker prevents connecting across lost samples.
       // This is not an interpolated reading: every quantity is unavailable.
       const missing = Array<number | null>(names.length).fill(null);
       additions.push({ elapsedS: (lastTime + decoded.value.elapsedS) / 2,
-        positionRad: missing, referenceRad: missing, velocityRadS: missing,
-        errorRad: missing, actuatorTorqueNm: missing, compensationTorqueNm: null });
+        simulationTimeS: null, source: null, positionRad: missing, referenceRad: missing,
+        velocityRadS: missing, errorRad: missing, actuatorTorqueNm: missing,
+        compensationTorqueNm: null, controlInput: null });
     }
     additions.push(decoded.value);
     lastIndex = decoded.index;
     lastTime = decoded.value.elapsedS;
+    if (simulationTime !== null) lastSimulationTime = simulationTime;
   }
   if (additions.length) {
     samples = [...samples, ...additions];
@@ -106,5 +149,8 @@ export function receiveTracking(previous: TrackingHistory, raw: Record<string, u
     lastSampleIndex: lastIndex,
     // Heartbeats in paused/completed states must not make old readings fresh.
     receivedAtMs: additions.length ? nowMs : sameRun ? previous.receivedAtMs : null,
+    sourceKind: additions.length
+      ? (additions[additions.length - 1].source ?? (sameRun ? previous.sourceKind : null))
+      : sameRun ? previous.sourceKind : null,
   };
 }

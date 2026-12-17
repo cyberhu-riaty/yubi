@@ -15,7 +15,11 @@
  *   所以每条曲线只留最近 `曲线容量` 个点，且**按墙钟时间**淘汰
  *   （用墙钟而不是仿真时间：物理暂停时仿真时间不动，曲线会挤成一坨）。
  */
+import { confirmedTime, openingStep, referenceKey, type Opening, type OperationResult } from "./observation";
+import { ensureReferenceSummary, getReferenceWorkbenchState, referenceIndexFromParameters,
+  referenceWorkbenchReady, selectReferenceIndex, useReferenceWorkbench } from "./reference_workbench";
 import { useSyncExternalStore } from "react";
+import type { ServerReferenceResult as ReferenceResult, ClientReferenceCommand as ReferenceCommand } from "../generated/contract";
 import { emptyTrackingHistory, receiveTracking, type TrackingHistory } from "./live_tracking";
 import { BackendConnection, guessBackendUrl, type CommandReceipt, type MessageFrame, type Handshake, type ConnectionState, type SamplePoint } from "./connection";
 
@@ -66,6 +70,7 @@ export interface SystemState {
 
 /** Run / Pause / Reset 后由仿真侧确认的状态；不根据按钮点击自行猜。 */
 export interface SimulationState {
+  reported_time?: number;
   state?: "running" | "paused" | string;
   gravity_enabled?: boolean;
   simulation_time?: number;
@@ -87,6 +92,7 @@ export interface ExperimentItem {
 
 /** 注册实验的选择、进度和自动导出结果。 */
 export interface ExperimentState {
+  run_id?: string;
   current?: string;
   name?: string;
   status?: string;
@@ -117,6 +123,8 @@ export interface DiagnosticItem {
   passed?: boolean;
   description?: string;
   seconds?: number;
+  details?: string;
+  command?: string;
 }
 
 /** 自检报告（来自 `诊断桥`，真跑 tools/selfchecks 下的脚本） */
@@ -192,6 +200,7 @@ export interface AlertTable {
 
 /** Trajectory planning result published by ``planning_bridge``. */
 export interface PlanningResult {
+  plan_id?: string;
   status?: string;
   waypoint_count?: number;
   dof?: number;
@@ -231,6 +240,10 @@ export interface PlanningResult {
   envelope?: number[];
   path_axis?: number[];
   speed_axis?: number[];
+  notice?: string;
+  velocity_limits?: number[];
+  acceleration_limits?: number[];
+  jerk_limits?: number[];
 }
 
 export interface DeploymentItem {
@@ -248,6 +261,13 @@ export interface DeploymentState {
   manifest?: DeploymentItem[];
   description?: string;
   errors?: string;
+  project?: string;
+  model?: string;
+  model_display_name?: string;
+  algorithms?: string[];
+  model_sha256?: string;
+  revision?: string;
+  export_mode?: string;
 }
 
 export interface AssetLibrary {
@@ -321,6 +341,8 @@ export interface UIState {
   experiment: SnapshotDomain<ExperimentState>;
   /** Dedicated tracking history keyed by backend run ID, in simulation time. */
   liveTracking: TrackingHistory;
+  opening: Opening | null;
+  referenceResult: ReferenceResult | null;
   /** 简单关节控制目标与当前状态 */
   control: SnapshotDomain<ControlState>;
   /** 自检报告 */
@@ -340,7 +362,7 @@ export interface UIState {
    * 这里如实声明，别在类型上"美化"成扁平结构：类型与实现对不上时，
    * 错的是类型（实测踩过：少剥一层导致表格渲染出一堆 `--` 行）。
    */
-  parameters: SnapshotDomain<{ parameters?: Record<string, ParameterItem> }>;
+  parameters: SnapshotDomain<{ parameters?: Record<string, ParameterItem>; run_id?: string; outcomes?: OperationResult[] }>;
   identification: SnapshotDomain<IdentificationState>;
   /** {曲线名: 采样点[]} —— 只留最近 N 个点 */
   charts: Record<string, SamplePoint[]>;
@@ -368,6 +390,8 @@ let state: UIState = {
   simulation: { ...emptySnapshot },
   experiment: { ...emptySnapshot },
   liveTracking: emptyTrackingHistory(),
+  opening: null,
+  referenceResult: null,
   control: { ...emptySnapshot },
   diagnostics: { ...emptySnapshot },
   plugins: { ...emptySnapshot },
@@ -422,9 +446,10 @@ export function startConnection(): () => void {
   const cancel = backend.subscribe((e) => {
     if (e.state) updateState((s) => ({ ...s, connection: e.state! }));
     if (e.error) updateState((s) => ({ ...s, error: e.error! }));
+    if (e.handshake) lastSequence.clear();
     if (e.handshake) updateState((s) => ({ ...s, handshake: e.handshake!, error: null }));
     if (e.receipt) updateState((s) => ({ ...s, receipt: e.receipt! }));
-    if (e.frame) receiveFrame(e.frame);
+    if (e.frame) acceptFrame(e.frame);
   });
   backend.connect();
 
@@ -437,6 +462,52 @@ export function startConnection(): () => void {
     window.clearInterval(heartbeat);
     backend.close();
   };
+}
+
+const lastSequence = new Map<string, number>();
+const retired = new Set<string>();
+function acceptFrame(frame: MessageFrame): void {
+  const topic = frame.topic;
+  if (frame.sequence && frame.sequence <= (lastSequence.get(topic) ?? 0)) return;
+  if (frame.sequence) lastSequence.set(topic, frame.sequence);
+  if (!["simulation.state", "tracking.state", "experiment.state", "model.state", "project.state", "parameter.table", "reference.result"].includes(topic)) {
+    receiveFrame(frame);
+    return;
+  }
+  const id = String(frame.data.run_id ?? "");
+  if (id && (retired.has(id) || id === state.opening?.previous && topic !== "experiment.state")) return;
+  const before = state.liveTracking.runId;
+  receiveFrame(frame);
+  if (before && state.liveTracking.runId !== before) {
+    retired.add(before);
+    if (retired.size > 128) retired.delete(retired.values().next().value!);
+  }
+  const exp = state.experiment.data;
+  if (state.opening && topic === "experiment.state" && exp?.status === "load_failed") {
+    failOpening(state.opening, exp.description || "load_failed");
+    return;
+  }
+  if (openingStep(state)) return;
+  // The shell reads these legacy domains. Project one confirmed frame into
+  // both, keeping raw simulation timestamps for discontinuity detection.
+  const t = state.liveTracking;
+  const sim = state.simulation.data;
+  const absolute = t.samples.at(-1)?.simulationTimeS ?? t.elapsedS;
+  if (exp && (exp.elapsed_s !== t.elapsedS || (sim && sim.simulation_time !== absolute))) {
+    updateState(s => ({ ...s,
+      experiment: { ...s.experiment, data: { ...exp, elapsed_s: t.elapsedS } },
+      simulation: sim ? { ...s.simulation, data: { ...sim, simulation_time: absolute } } : s.simulation,
+    }));
+  }
+  if (state.opening) updateState(s => ({ ...s, opening: null }));
+  if (exp?.current === referenceKey) {
+    const index = referenceIndexFromParameters(state.parameters.data);
+    const wb = getReferenceWorkbenchState();
+    if (!wb.summary && !wb.summaryError) ensureReferenceSummary();
+    if (index !== null && !wb.switching && wb.desiredIndex !== index && wb.error !== "switch_failed") {
+      selectReferenceIndex(index);
+    }
+  }
 }
 
 function receiveFrame(frame: MessageFrame): void {
@@ -479,13 +550,13 @@ function receiveFrame(frame: MessageFrame): void {
         const resetOccurred = typeof previousState?.reset_count === "number"
           && typeof nextState.reset_count === "number"
           && nextState.reset_count > previousState.reset_count;
-        const timeReversed = typeof previousState?.simulation_time === "number"
+        const timeReversed = typeof previousState?.reported_time === "number"
           && typeof nextState.simulation_time === "number"
-          && nextState.simulation_time + 1e-9 < previousState.simulation_time;
+          && nextState.simulation_time + 1e-9 < previousState.reported_time;
         const resetCharts = resetOccurred || timeReversed;
         return {
           ...s,
-          simulation: { data: nextState, frameId: frame.sequence ?? 0, timestamp: timestamp },
+          simulation: { data: { ...nextState, reported_time: nextState.simulation_time }, frameId: frame.sequence ?? 0, timestamp: timestamp },
           // Reset 是新的实验段：不把复位前后两个不连续状态连成假的竖线。
           charts: resetCharts ? {} : s.charts,
           chartFrameCount: resetCharts ? 0 : s.chartFrameCount,
@@ -493,6 +564,9 @@ function receiveFrame(frame: MessageFrame): void {
       });
       return;
     }
+    case "reference.result":
+      updateState(s => ({ ...s, referenceResult: frame.data as unknown as ReferenceResult }));
+      return;
     case "experiment.state":
       updateState((s) => ({
         ...s,
@@ -506,7 +580,33 @@ function receiveFrame(frame: MessageFrame): void {
       updateState((s) => ({ ...s, project: { data: frame.data as ProjectState, frameId: frame.sequence ?? 0, timestamp: timestamp } }));
       return;
     case "model.state":
-      updateState((s) => ({ ...s, model: { data: frame.data as ModelState, frameId: frame.sequence ?? 0, timestamp: timestamp } }));
+      updateState((s) => {
+        const nextModel = frame.data as ModelState;
+        const previousPath = s.model.data?.current_path ?? "";
+        const nextPath = nextModel.current_path ?? "";
+        // The first model snapshot after connecting is not a switch; clearing
+        // there would discard an experiment.state that arrived just before it.
+        const modelChanged = Boolean(previousPath) && previousPath !== nextPath;
+        return {
+          ...s,
+          model: { data: nextModel, frameId: frame.sequence ?? 0, timestamp },
+          ...(modelChanged ? {
+            // A new model invalidates every model-shaped result. Waiting for a
+            // new id/version prevents a late reply for the old robot from
+            // repopulating these domains.
+            planning: { ...emptySnapshot },
+            // Run-tagged experiment, tracking and parameter frames can precede model.state.
+            identification: { ...emptySnapshot },
+            control: { ...emptySnapshot },
+            alerts: { ...emptySnapshot },
+            system: { ...emptySnapshot },
+            deployment: { ...emptySnapshot },
+            referenceResult: null,
+            charts: {},
+            chartFrameCount: 0,
+          } : {}),
+        };
+      });
       return;
     case "parameter.table":
       updateState((s) => ({
@@ -559,12 +659,109 @@ function prune(point: SamplePoint[], now: number): SamplePoint[] {
 // ---------------------------------------------------------------------------
 // 命令（都走"校验 + 回执"，见 连接.ts）
 // ---------------------------------------------------------------------------
+function failOpening(request: Opening, error: string) {
+  if (state.opening === request) updateState(s => ({ ...s, opening: { ...request, error } }));
+}
+
+async function openRun(options: Omit<Opening, "previous">, send: () => Promise<CommandReceipt>) {
+  const request = { ...options, previous: state.liveTracking.runId };
+  updateState(s => ({ ...s, opening: request }));
+  window.setTimeout(() => failOpening(request, "timeout"), 12000);
+  try {
+    const receipt = await send();
+    if (!receipt.passed) failOpening(request, receipt.description);
+    return receipt;
+  } catch (error) {
+    failOpening(request, String(error));
+    throw error;
+  }
+}
+
+/** Single toolbar contract, including async reference readiness and retry context. */
+export function useRunControls() {
+  const tracking = useStore(s => s.liveTracking);
+  const elapsedS = useStore(confirmedTime);
+  const opening = useStore(s => s.opening);
+  const step = useStore(openingStep);
+  const connection = useStore(s => s.connection);
+  const experiment = useStore(s => s.experiment.data);
+  const parameters = useStore(s => s.parameters.data);
+  const wb = useReferenceWorkbench(s => s);
+  const reference = experiment?.current === referenceKey;
+  const busy = opening?.error ? false : !!opening || !!step || (reference &&
+    (!wb.summary || !referenceWorkbenchReady(referenceIndexFromParameters(parameters))));
+  const error = opening?.error || (reference && (wb.error || wb.summaryError))
+    || (experiment?.status === "load_failed" || experiment?.status === "export_failed"
+      ? experiment.description || experiment.status : "");
+  const status = connection !== "connected" ? "offline" : error ? "error" : busy ? "loading"
+    : experiment?.status === "saving" ? "saving" : tracking.status;
+  const action = status === "running" ? "pause" : status === "completed" ? "replay"
+    : ["ready","paused"].includes(status) ? "run" : null;
+  return { status, action, reason: error || (action ? "" : step || status),
+    canReset: connection === "connected" && !busy && status !== "saving" && !!tracking.runId,
+    elapsedS, runId: tracking.runId, target: opening?.experiment || opening?.model || experiment?.current,
+    directory: experiment?.result_directory, receipt: useStore(s => s.receipt) };
+}
+
+let replaying: Promise<CommandReceipt> | null = null;
+export function runReady(s: UIState) {
+  if (s.connection !== "connected" || s.opening || openingStep(s)) return false;
+  const wb = getReferenceWorkbenchState();
+  return s.experiment.data?.current !== referenceKey || (!!wb.summary && !wb.summaryError &&
+    referenceWorkbenchReady(referenceIndexFromParameters(s.parameters.data)));
+}
+
+export async function observe(action: "apply" | "export", key = "", value = 0): Promise<OperationResult> {
+  const run = state.liveTracking.runId;
+  if (!runReady(state)) throw new Error("Run unavailable");
+  const id = crypto.randomUUID();
+  const receipt = await backend.sendCommand("command.observation", {
+    action, run_id: run, request_id: id, key, value,
+  });
+  if (!receipt.passed) throw new Error(receipt.description);
+  const deadline = Date.now() + (action === "export" ? 30000 : 5000);
+  while (Date.now() < deadline && state.liveTracking.runId === run && state.connection === "connected") {
+    const result = state.parameters.data?.outcomes?.find(r => r.request_id === id && r.run_id === run);
+    if (result?.error) throw new Error(result.error);
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  throw new Error("No confirmation");
+}
+
 export const commands = {
-  loadExperiment(experiment: string) {
-    return backend.sendCommand("command.experiment", { action: "load", experiment });
+  reference(payload: ReferenceCommand) {
+    return backend.sendCommand("command.reference", { ...payload });
   },
-  controlSimulation(action: "run" | "pause" | "reset") {
-    return backend.sendCommand("command.simulation", { action });
+  loadExperiment(experiment: string) {
+    return openRun({ experiment }, () => backend.sendCommand("command.experiment", { action: "load", experiment }));
+  },
+  async controlSimulation(action: "run" | "pause" | "reset"): Promise<CommandReceipt> {
+    const send = () => backend.sendCommand("command.simulation", { action });
+    const refused = (description: string) => ({ passed: false, topic: "command.simulation", description });
+    if (action === "run" && !runReady(state)) return refused("等待工作区就绪 / Waiting for workspace");
+    if (action === "run" && state.liveTracking.status === "completed") return refused("请重播 / Replay required");
+    const oldId = state.liveTracking.runId;
+    const receipt = await (action === "reset" ? openRun({ reset: true }, send) : send());
+    if (!receipt.passed) return receipt;
+    const until = Date.now() + 10000;
+    while (Date.now() < until && state.connection === "connected") {
+      const t = state.liveTracking;
+      if (action === "reset" ? t.runId !== oldId && !state.opening && t.elapsedS === 0
+        : t.runId === oldId && (action === "pause"
+          ? t.status !== "running" && state.simulation.data?.state === "paused"
+          : t.status === "running" || (t.status === "completed" && state.experiment.data?.status === "completed"))) return receipt;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    return refused("未收到仿真确认 / Simulation not confirmed");
+  },
+  replay(): Promise<CommandReceipt> {
+    if (!replaying) {
+      replaying = commands.controlSimulation("reset").then(reset =>
+        reset.passed ? commands.controlSimulation("run") : reset
+      ).finally(() => { replaying = null; });
+    }
+    return replaying;
   },
   setSimulationSpeed(speedMultiplier: number) {
     return backend.sendCommand("command.simulation", {
@@ -583,14 +780,17 @@ export const commands = {
   clearWaypoints() {
     return backend.sendCommand("command.planning", { action: "clear_waypoints" });
   },
-  executeTrajectory() {
-    return backend.sendCommand("command.planning", { action: "execute" });
+  executeTrajectory(planId = state.planning.data?.plan_id) {
+    if (!planId || planId !== state.planning.data?.plan_id) return Promise.resolve<CommandReceipt>({
+      passed: false, topic: "command.planning", description: "规划已改变 / Plan changed",
+    });
+    return backend.sendCommand("command.planning", { action: "execute", plan_id: planId });
   },
   stopTrajectory() {
     return backend.sendCommand("command.planning", { action: "stop_execution" });
   },
   planCartesian(points: { xyz: number[] }[], limits?: {
-    velocity_limits?: number[]; acceleration_limits?: number[];
+    velocity_limits?: number[]; acceleration_limits?: number[]; jerk_limits?: number[];
   }) {
     return backend.sendCommand("command.planning", {
       action: "plan",
@@ -598,6 +798,7 @@ export const commands = {
       ...(limits?.velocity_limits ? { velocity_limits: limits.velocity_limits } : {}),
       ...(limits?.acceleration_limits
         ? { acceleration_limits: limits.acceleration_limits } : {}),
+      ...(limits?.jerk_limits ? { jerk_limits: limits.jerk_limits } : {}),
     });
   },
   planTrajectory(
@@ -620,8 +821,10 @@ export const commands = {
   deviceAction(action: string, parameters?: Record<string, number>) {
     return backend.sendCommand("命令.设备", { action: action, ...(parameters ?? {}) });
   },
-  exportDeployment() {
-    return backend.sendCommand("命令.部署", { action: "导出" });
+  exportDeployment(mode?: "current" | "saved") {
+    return backend.sendCommand("命令.部署", {
+      action: mode === "current" ? "导出当前" : mode === "saved" ? "导出已保存" : "导出",
+    });
   },
   runDiagnostics() {
     return backend.sendCommand("命令.诊断", { action: "运行" });
@@ -631,7 +834,7 @@ export const commands = {
     return backend.sendCommand("命令.高亮", { joint: joint, seconds: seconds });
   },
   switchModel(path: string, displayName = "") {
-    return backend.sendCommand("command.model", { path, display_name: displayName });
+    return openRun({ model: path, displayName }, () => backend.sendCommand("command.model", { path, display_name: displayName }));
   },
   /** 改参数：键必须是参数表里的全名（形如「插件名·参数名」） */
   updateParameters(updates: Record<string, number>) {
@@ -648,7 +851,9 @@ export const commands = {
     return backend.sendCommand("命令.辨识", { action: "开始", duration: durationSeconds });
   },
   stopIdentification() {
-    return backend.sendCommand("命令.辨识", { action: "停止", duration: 0 });
+    // Only start has a sampling duration. Sending duration=0 on stop made the
+    // contract reject the command before the plugin could even see it.
+    return backend.sendCommand("命令.辨识", { action: "停止" });
   },
   startRecording(frequency = 100, note = "") {
     return backend.sendCommand("命令.录制", { action: "开始", frequency: frequency, note: note });

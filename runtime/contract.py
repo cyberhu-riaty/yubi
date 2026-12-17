@@ -53,7 +53,10 @@ from typing import Any
 #  20（2026-11-02）：仿真运行/重力消息迁移为英文；删除中文重力桥模块。
 #  21（2026-11-02）：参数表、参数修改与参数事务迁移为英文；删除中文参数桥模块。
 #  22（2026-11-17）：补 tracking.state，使用运行编号和仿真时间发布逐关节跟踪历史。
-VERSION = 22
+#  23（2026-11-18）：参考回放结果导出命令与完成状态。
+#  24（2026-12-15）：规划结果带实际限值与提示；部署包摘要来自生成的清单。
+#  25（2026-12-17）：观测回执、运行编号与规划版本。
+VERSION = 25
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,6 +81,12 @@ class Topic:
 # ---------------------------------------------------------------------------
 _OUTBOUND = (
     Topic(
+        name="reference.result", class_name="ReferenceResult", direction="下行", kind="快照",
+        summary="参考回放结果保存/打开目录的真实完成状态",
+        fields=(Field("request_id", "string"), Field("status", "string"),
+                Field("directory", "string"), Field("error", "string"), Field("run_id", "string")),
+    ),
+    Topic(
         name="指标", class_name="MetricsSnapshot", direction="下行", kind="快照",
         summary="插件 指标() 报上来的实时数值，曲线的数据源（30 Hz 限频）",
         fields=(
@@ -98,6 +107,8 @@ _OUTBOUND = (
                  "  后果是前端把 `范围` 数组当成对象逐字符渲染，表格里出现一堆 0=N 1=· 的乱码。\n"
                  "  这正是「契约必须对着实现自证」的理由：`工具/验证/契约自检.py` 现在会\n"
                  "  用真实插件的 `adjustable_parameters()` 产出核对本字段的形状。"),
+            Field("run_id", "string", "参数所属运行"),
+            Field("outcomes", "object[]", "最近观测操作的请求编号、运行编号、实际值与生效边界时间或错误"),
         ),
     ),
     Topic(
@@ -203,11 +214,16 @@ _OUTBOUND = (
             Field("comparison", "object", "同一路径换约束重规划后的对比"),
             Field("inverse_kinematics", "string", "笛卡尔输入的逆解说明；空 = 关节输入"),
             Field("output_path", "string", "离线产物目录（输出/05_轨迹/…，空 = 没存）"),
-            Field("execution_status", "string", "idle / running / completed / interrupted"),
+            Field("execution_status", "string", "idle / ready（已准备，等待运行）/ running / completed / interrupted"),
             Field("execution_progress", "number", "0..1"),
             Field("envelope", "number[]", "v_s_max(s) 采样（≤200 点）"),
             Field("path_axis", "number[]", "对应的 s"),
             Field("speed_axis", "number[]", "实际 sd(s)"),
+            Field("notice", "string", "非失败提示（如已记录第 N 个航点、重复姿态已忽略）"),
+            Field("velocity_limits", "number[]", "本次实际采用的速度限值 rad/s"),
+            Field("acceleration_limits", "number[]", "本次实际采用的加速度限值 rad/s²"),
+            Field("jerk_limits", "number[]", "本次实际采用的加加速度限值 rad/s³"),
+            Field("plan_id", "string", "本次规划编号"),
         ),
     ),
     Topic(
@@ -222,6 +238,13 @@ _OUTBOUND = (
             Field("清单", "object[]", "每项：{文件, 说明, 字节}"),
             Field("说明", "string", "给人看的一句话"),
             Field("出错", "string", "失败原因（空 = 正常）"),
+            Field("project", "string", "本次包内 项目.json 的项目名"),
+            Field("model", "string", "本次包内 项目.json 的模型路径"),
+            Field("model_display_name", "string", "该模型的显示名"),
+            Field("algorithms", "string[]", "包内算法源码的实际顺序（插件标识）"),
+            Field("model_sha256", "string", "包内 模型清单.md 引用的模型 sha256"),
+            Field("revision", "string", "已生成文件内容的摘要；用于判定包是否同一版本"),
+            Field("export_mode", "string", "saved / current：已保存版本或当前生效配置"),
         ),
     ),
     Topic(
@@ -277,6 +300,7 @@ _OUTBOUND = (
         name="experiment.state", class_name="ExperimentState", direction="下行", kind="快照",
         summary="当前实验、可选实验、运行进度与自动导出结果",
         fields=(
+            Field("run_id", "string", "与 tracking.state 一致的运行编号"),
             Field("current", "string", "当前实验注册名；空表示未选择"),
             Field("name", "string", "当前实验显示名"),
             Field("status", "string", "not_selected / loaded / running / paused / completed / failed"),
@@ -302,7 +326,7 @@ _OUTBOUND = (
             Field("elapsed_s", "number", "运行段内的仿真时间，暂停时不变"),
             Field("duration_s", "any", "实验时长秒；未知时为 null"),
             Field("compensation_state", "string", "unavailable / disabled / enabled"),
-            Field("samples", "object[]", "带 sample_index 的重复尾部；elapsed_s 及逐关节 position_rad/reference_rad/velocity_rad_s/error_rad/actuator_torque_nm/compensation_torque_nm；缺失值 null"),
+            Field("samples", "object[]", "带 sample_index 的重复尾部；source、simulation_time_s、原始执行器输入 control_input、elapsed_s 及逐关节 position_rad/reference_rad/velocity_rad_s/error_rad/actuator_torque_nm/compensation_torque_nm；缺失值 null"),
             Field("description", "string", "数据来源说明"),
         ),
     ),
@@ -380,6 +404,7 @@ _INBOUND = (
             Field("smoothing_iterations", "number", "0 = 不平滑"),
             Field("smoothing_factor", "number", "≤0.49"),
             Field("deviation_tolerance", "number", "rad"),
+            Field("plan_id", "string", "执行时校验当前规划编号"),
         ),
     ),
     Topic(
@@ -432,6 +457,19 @@ _INBOUND = (
             Field("action", "string", "load"),
             Field("experiment", "string", "ExperimentRegistry 中的注册名"),
         ),
+    ),
+    Topic(
+        name="command.observation", class_name="ObservationCommand", direction="上行", kind="命令",
+        summary="在指定运行内调参或导出普通项目",
+        fields=(Field("action", "string"), Field("run_id", "string"), Field("request_id", "string"),
+                Field("key", "string"), Field("value", "number")),
+    ),
+    Topic(
+        name="command.reference", class_name="ReferenceCommand", direction="上行", kind="命令",
+        summary="保存参考轨迹完整结果/已播放片段或打开已生成目录",
+        fields=(Field("action", "string"), Field("request_id", "string"), Field("index", "number"),
+                Field("source", "string"), Field("until_s", "number"), Field("joint", "number"),
+                Field("run_id", "string"), Field("directory", "string")),
     ),
     Topic(
         name="命令.控制目标", class_name="ControlTargetCommand", direction="上行", kind="命令",
@@ -551,8 +589,11 @@ def _matches_type(value: Any, type_marker: str) -> bool:
 
 # 每条命令字段的额外约束（不做的话，"动作" 写成任意字符串都能过）
 _ENUM_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("command.reference", "action"): ("export", "open_results"),
+    ("command.reference", "source"): ("archive", "recompute", "corrected"),
     ("command.parameter_transaction", "action"): ("apply",),
     ("command.simulation", "action"): ("run", "pause", "reset", "speed"),
+    ("command.observation", "action"): ("apply", "export"),
     ("command.experiment", "action"): ("load",),
     ("command.planning", "action"): (
         "plan", "record_waypoint", "clear_waypoints", "load_waypoints",
@@ -562,6 +603,9 @@ _ENUM_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
     ("命令.录制", "动作"): ("开始", "停止", "回放", "start", "stop", "replay"),
 }
 _VALUE_RANGES: dict[tuple[str, str], tuple[float, float]] = {
+    ("command.reference", "index"): (0, 9),
+    ("command.reference", "joint"): (0, 5),
+    ("command.reference", "until_s"): (-1, 3600),
     ("command.simulation", "speed_multiplier"): (0.25, 4.0),
     ("命令.辨识", "时长"): (0.1, 3600.0),
     ("命令.录制", "频率"): (1.0, 10000.0),
@@ -636,6 +680,8 @@ def find_drift() -> list[str]:
         "SimulationControlCommand": "simulation_control",
         "ExperimentState": "experiment_bridge", "ExperimentCommand": "experiment_bridge",
         "LiveTrackingState": "live_tracking_bridge",
+        "ObservationCommand": "observation_bridge",
+        "ReferenceCommand": "reference_results", "ReferenceResult": "reference_results",
         "PlanningResult": "planning_bridge", "PlanningCommand": "planning_bridge",
         "ControlState": "control_bridge", "ControlTargetCommand": "control_bridge",
         "SwitchModelCommand": "model_bridge", "ApplyAlgorithmsCommand": "model_bridge",

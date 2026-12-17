@@ -100,32 +100,17 @@ export function Sidebar({ step: step, open: open, onCollapse: onCollapse }: Side
       className="flex h-full min-w-0 flex-col overflow-hidden"
       style={{ background: "var(--bg-menu)" }}
     >
-      <header
-        className="flex flex-none items-center gap-1.5 px-2.5 py-1.5"
-        style={{ borderBottom: "1px solid var(--border)", background: "var(--bg-title)" }}
-      >
-        {/* 应用名：整个单窗口里它只在这里出现一次（`<title>` 在窗口里看不见） */}
-        <span className="flex-none text-dim" title={t("应用.副标题")} style={{ fontWeight: 600 }}>
-          {t("应用.名称")}
-        </span>
-        <span aria-hidden="true" className="flex-none text-dim">
-          ·
-        </span>
-        <span className="truncate">{t(currentStep.nameKey)}</span>
+      <header className="workbench-heading">
+        <h1 className="truncate" title={t(currentStep.nameKey)}>{t(currentStep.nameKey)}</h1>
         {incomplete[step] ? <Tag tone="notice">{t(`通用.${incomplete[step]}` as const)}</Tag> : null}
         <span className="flex-1" />
-        <Button size="small" variant="ghost" onPress={onCollapse} title={t("侧栏.收起")}>
+        {step === "定义" ? <ContextBar compact /> : null}
+        <Button size="small" variant="ghost" onPress={onCollapse} aria-label={t("侧栏.收起")} title={t("侧栏.收起")}>
           ‹
         </Button>
       </header>
-      <ContextBar />
-      {/* ★ 卡片化之后这里必须有间距：段与段紧贴时，圆角边框会互相"咬"在一起，
-             看起来比不分卡片还乱。8px + 左右内边距 = 图二那种"卡片浮在桌面上的"感觉。 */}
-      <div
-        className={`sidebar-scroll flex min-h-0 flex-1 flex-col gap-2 p-2 ${
-          step === "定义" ? "overflow-hidden" : "overflow-y-auto"
-        }`}
-      >
+      {step === "定义" ? null : <ContextBar />}
+      <div className={`sidebar-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto ${step === "定义" || step === "验证" ? "workbench-content" : "p-2"}`}>
         {renderView(step)}
       </div>
     </aside>

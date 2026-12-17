@@ -35,6 +35,11 @@ import numpy as np
 import mujoco
 import model_loader
 
+
+class IdentificationCancelled(Exception):
+    """The user cancelled the current identification job."""
+
+
 # ---------------------------------------------------------------------------
 # 数据结构
 # ---------------------------------------------------------------------------
@@ -128,7 +133,8 @@ def default_excitation(t: float, home: np.ndarray, amplitude: float = 0.25) -> n
 
 
 def collect_data(model_path: str, duration: float = 2.0, mass_overrides: dict | None = None,
-           KP: float = 400.0, KD: float = 40.0, note: str = "") -> CollectedData:
+           KP: float = 400.0, KD: float = 40.0, note: str = "",
+           progress_callback=None, cancel_event=None) -> CollectedData:
     """在模型上做闭环激励并记录 q/v/τ。
 
     参数
@@ -147,7 +153,11 @@ def collect_data(model_path: str, duration: float = 2.0, mass_overrides: dict | 
     home = d.qpos.copy()
 
     time, qs, vs, us = [], [], [], []
-    for k in range(int(duration / model.opt.timestep)):
+    total = max(1, int(duration / model.opt.timestep))
+    report_every = max(1, total // 50)
+    for k in range(total):
+        if cancel_event is not None and cancel_event.is_set():
+            raise IdentificationCancelled("用户已取消采样")
         t = k * model.opt.timestep
         desired = default_excitation(t + model.opt.timestep, home)
         torque = KP*(desired - d.qpos) - KD*d.qvel + d.qfrc_bias
@@ -155,6 +165,8 @@ def collect_data(model_path: str, duration: float = 2.0, mass_overrides: dict | 
         mujoco.mj_step(model, d)
         time.append(d.time); qs.append(d.qpos.copy())
         vs.append(d.qvel.copy()); us.append(d.ctrl.copy())
+        if progress_callback is not None and (k + 1) % report_every == 0:
+            progress_callback(k + 1, total, float(d.time))
     return CollectedData(np.array(time), np.array(qs), np.array(vs), np.array(us),
                     model_path=model_path, note=note)
 
@@ -190,7 +202,8 @@ def write_parameter(spec: mujoco.MjSpec, target: tuple[str, str], value: float) 
 
 
 def identify(data: CollectedData, parameter_definitions: list[ParameterDefinition], stride: int = 5,
-         max_iterations: int = 25, print_result=print) -> IdentificationResult:
+         max_iterations: int = 25, print_result=print,
+         progress_callback=None, cancel_event=None) -> IdentificationResult:
     """用一步预测误差做 Gauss-Newton 辨识。返回 辨识结果。"""
     model_path = data.model_path
     parameter_name = [p.name for p in parameter_definitions]
@@ -232,6 +245,8 @@ def identify(data: CollectedData, parameter_definitions: list[ParameterDefinitio
     print_result(f'  初值 {np.round(x, 4)} → 残差 {cost:.8f}')
 
     for iteration in range(max_iterations):
+        if cancel_event is not None and cancel_event.is_set():
+            raise IdentificationCancelled("用户已取消辨识")
         J = np.zeros((r.size, x.size))
         for j in range(x.size):
             step = max(1e-6, 1e-4 * abs(x[j]))
@@ -261,6 +276,8 @@ def identify(data: CollectedData, parameter_definitions: list[ParameterDefinitio
         if not improvement and gain < 1e-3:
             print_result(f'  轮 {iteration + 1:2d}: 无法继续改进，停止')
             break
+        if progress_callback is not None:
+            progress_callback(iteration + 1, max_iterations)
 
     return IdentificationResult(parameters=parameter_definitions, estimates=x, residual_history=history,
                     rollout_count=total[0], elapsed_time=time.time() - t0)

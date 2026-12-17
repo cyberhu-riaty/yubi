@@ -16,7 +16,7 @@
  *   · 不把"关节状态"编出来：没有关节角数据源，浮层里就写"还没有指标序列"，
  *     而不是画一排看起来像关节角的数字
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Tag } from "../components/Badge";
 import { Button } from "../components/Button";
 import { ValueTable, NumericText, type ValueRow } from "../components/DataTable";
@@ -25,6 +25,10 @@ import { finishCommand as finishCommand, recordCommandStart as recordCommandStar
 import type { SamplePoint } from "../data/connection";
 import { CONTRACT_VERSION, PROTOCOL_VERSION } from "@generated/contract";
 import { useTheme } from "../generated/appearance";
+import {
+  referenceIndexFromParameters,
+  useReferenceWorkbench,
+} from "../data/reference_workbench";
 import { connectionTranslationKeys, useTranslation } from "../views/i18n";
 import { requestStepNavigation } from "./step_navigation";
 
@@ -39,6 +43,8 @@ export function MainArea({ ROW_LIMIT: ROW_LIMIT = 12 }: MainAreaProps) {
   const connection = useStore((s) => s.connection);
   const chartCount = useStore((s) => s.charts);
   const theme = useTheme();
+  const [openingExample, setOpeningExample] = useState(false);
+  const hasRobot = (model?.dof ?? 0) > 0;
 
   const names = useMemo(() => Object.keys(chartCount).sort(), [chartCount]);
   const displayBar = names.slice(0, ROW_LIMIT);
@@ -62,6 +68,18 @@ export function MainArea({ ROW_LIMIT: ROW_LIMIT = 12 }: MainAreaProps) {
     { key: t("关于.契约版本"), value: <span className="monospace">{`${CONTRACT_VERSION} / ${PROTOCOL_VERSION}`}</span> },
   ];
 
+  const openUr5eExample = async () => {
+    setOpeningExample(true);
+    try {
+      const startedAt = recordCommandStart();
+      const receipt = await commands.loadExperiment("ur5e_pd_tracking");
+      finishCommand("command.experiment", receipt, startedAt, { module: "示例" });
+      if (receipt.passed) requestStepNavigation("验证");
+    } finally {
+      setOpeningExample(false);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* 视口本体：只画"这是占位"的说明，不画任何几何 */}
@@ -80,7 +98,21 @@ export function MainArea({ ROW_LIMIT: ROW_LIMIT = 12 }: MainAreaProps) {
             className="panel flex flex-none flex-wrap items-center gap-2 px-3 py-2"
             style={{ background: "var(--bg-panel)" }}
           >
-            <span className="min-w-0 truncate text-[0.82em] text-dim">{t("中区.未接入")}</span>
+            {!hasRobot ? (
+              <>
+                <span className="min-w-0 text-[0.85em] text-dim">{t("中区.空场景.提示")}</span>
+                <Button variant="primary" size="small" disabled={openingExample || connection !== "connected"}
+                        onPress={() => void openUr5eExample()}>
+                  {openingExample ? "…" : t("中区.打开示例")}
+                </Button>
+                <Button variant="secondary" size="small" onPress={() => requestStepNavigation("定义")}>
+                  {t("中区.选择模型")}
+                </Button>
+                <span className="text-[0.78em] text-dim">{t("中区.复位提示")}</span>
+              </>
+            ) : (
+              <span className="min-w-0 truncate text-[0.82em] text-dim">{t("中区.未接入")}</span>
+            )}
           </div>
 
           <div className="grid min-h-0 flex-1 grid-cols-2 gap-2 overflow-y-auto">
@@ -149,7 +181,25 @@ export function SimulationToolbar() {
   const [gravityBusy, setGravityBusy] = useState(false);
   const [speedBusy, setSpeedBusy] = useState(false);
   const [experimentBusy, setExperimentBusy] = useState(false);
+  const parameters = useStore((s) => s.parameters.data);
+  const referenceLoad = useReferenceWorkbench((s) => s.loading);
+  const referenceSwitch = useReferenceWorkbench((s) => s.switching);
+  const referenceDatasetIndex = useReferenceWorkbench((s) => s.dataset?.index ?? -1);
+  const referenceDesiredIndex = useReferenceWorkbench((s) => s.desiredIndex);
   const [selectedExperiment, setSelectedExperiment] = useState("");
+  const experimentPicker = useRef<HTMLDetailsElement>(null);
+  const settingsPicker = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    const closeOutside = (event: PointerEvent) => {
+      for (const picker of [experimentPicker.current, settingsPicker.current]) {
+        if (picker?.open && event.target instanceof Node && !picker.contains(event.target)) picker.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, []);
+
   const experimentOptionsSignature = (experiment?.available ?? [])
     .map((item) => item.key ?? "").join("|");
 
@@ -163,10 +213,16 @@ export function SimulationToolbar() {
   }, [experiment?.current, experimentOptionsSignature]);
 
   const ran = state?.state === "running";
-  const paused = state?.state === "paused";
   const gravityEnabled = state?.gravity_enabled ?? true;
   const canSend = connection === "connected" && !!model && !!state;
   const experimentCompleted = !!experiment?.current && experiment?.status === "completed";
+  const referenceActive = experiment?.current === "ur10_reference_replay";
+  const referenceIndex = referenceIndexFromParameters(parameters);
+  const referenceReady = referenceIndex !== null
+    && referenceDesiredIndex === referenceIndex
+    && referenceDatasetIndex === referenceIndex
+    && !referenceLoad && !referenceSwitch;
+  const referenceLoading = referenceActive && !referenceReady;
   const experimentStatusText = ({
     not_selected: t("simulation.experiment.status.not_selected"),
     loaded: t("simulation.experiment.status.loaded"),
@@ -187,7 +243,13 @@ export function SimulationToolbar() {
       const receipt = await commands.loadExperiment(selectedExperiment);
       finishCommand("command.experiment", receipt, startedAt,
         { module: "仿真·实验" });
-      if (receipt.passed) requestStepNavigation("验证");
+      if (receipt.passed) {
+        if (experimentPicker.current?.open) {
+          experimentPicker.current.open = false;
+          experimentPicker.current.querySelector("summary")?.focus();
+        }
+        requestStepNavigation("验证");
+      }
     } finally {
       setExperimentBusy(false);
     }
@@ -226,103 +288,157 @@ export function SimulationToolbar() {
     }
   };
 
+  const activeExperimentName = experiment?.current
+    ? experiment.name || experiment.available?.find((item) => item.key === experiment.current)?.name || experiment.current
+    : "";
+  const simulationStatus = t(state
+    ? ran ? "仿真控制.运行中" : "仿真控制.已暂停"
+    : "仿真控制.等待");
+  const showExperimentStatus = experimentCompleted || experiment?.status === "load_failed" || experiment?.status === "export_failed";
+  const selectedOption = experiment?.available?.find((item) => item.key === selectedExperiment);
+
   return (
-    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("仿真控制.标题")}>
-      <span className="font-semibold">{t("仿真控制.实验")}</span>
-      <select
-        className="control max-w-[190px] px-1.5 py-1 text-[0.82em]"
-        value={selectedExperiment}
-        disabled={experimentBusy || ran || !(experiment?.available?.length)}
-        title={experiment?.description || t("仿真控制.实验说明")}
-        onChange={(e) => setSelectedExperiment(e.target.value)}
-      >
-        {!experiment?.available?.length ? <option value="">{t("仿真控制.无实验")}</option> : null}
-        {(experiment?.available ?? []).map((item) => (
-          <option key={item.key} value={item.key} disabled={!!item.error}>
-            {item.name || item.key}
-          </option>
-        ))}
-      </select>
-      <Button
-        variant="secondary"
-        size="small"
-        disabled={!canSend || experimentBusy || ran || !selectedExperiment
-          || selectedExperiment === experiment?.current}
-        title={t("仿真控制.加载实验说明")}
-        onPress={() => void loadExperiment()}
-      >
-        {experimentBusy ? "…" : t("仿真控制.加载实验")}
-      </Button>
-      <Tag tone={experiment?.status === "completed" ? "success"
-        : experiment?.status === "running" ? "emphasis" : "neutral"}>
-        {experimentStatusText}
-      </Tag>
-      {experiment?.current ? (
-        <span className="monospace text-[0.78em] text-dim"
-          title={experiment.result_directory || experiment.description}>
-          {`${(experiment.elapsed_s ?? 0).toFixed(2)}/${(experiment.duration_s ?? 0).toFixed(2)} s`}
-        </span>
-      ) : null}
-      <span className="mx-0.5 h-4 w-px" style={{ background: "var(--border)" }} aria-hidden="true" />
-      <span className="mr-0.5 font-semibold">{t("仿真控制.标题")}</span>
-      <Tag tone={ran ? "success" : paused ? "emphasis" : "notice"}>
-        {state ? t(ran ? "仿真控制.运行中" : "仿真控制.已暂停") : t("仿真控制.等待")}
-      </Tag>
-      <Button
-        variant="primary"
-        size="small"
-        disabled={!canSend || !!busy || ran || experimentCompleted}
-        title={experimentCompleted ? t("仿真控制.实验完成说明") : t("仿真控制.运行说明")}
-        onPress={() => void execute("run")}
-      >
-        {busy === "run" ? "…" : t("仿真控制.运行")}
-      </Button>
-      <Button
-        variant="secondary"
-        size="small"
-        disabled={!canSend || !!busy || paused}
-        title={t("仿真控制.暂停说明")}
-        onPress={() => void execute("pause")}
-      >
-        {busy === "pause" ? "…" : t("仿真控制.暂停")}
-      </Button>
-      <Button
-        variant="secondary"
-        size="small"
-        disabled={!canSend || !!busy}
-        title={t("仿真控制.复位说明")}
-        onPress={() => void execute("reset")}
-      >
-        {busy === "reset" ? "…" : t("仿真控制.复位")}
-      </Button>
-      <span className="mx-0.5 h-4 w-px" style={{ background: "var(--border)" }} aria-hidden="true" />
-      <Button
-        variant="secondary"
-        size="small"
-        pressed={gravityEnabled}
-        disabled={!canSend || gravityBusy}
-        title={t("仿真控制.重力说明")}
-        onPress={() => void toggleGravity()}
-      >
-        {gravityBusy ? "…" : t(gravityEnabled ? "仿真控制.重力开" : "仿真控制.重力关")}
-      </Button>
-      <label className="flex items-center gap-1 text-[0.82em] text-dim">
-        <span>{t("仿真控制.速度")}</span>
-        <select
-          className="control px-1.5 py-1 monospace"
-          value={state?.speed_multiplier ?? 1}
-          disabled={!canSend || speedBusy}
-          title={t("仿真控制.速度说明")}
-          onChange={(e) => void updateSpeed(Number(e.target.value))}
+    <div
+      className="simulation-toolbar"
+      role="group"
+      aria-label={t("仿真控制.标题")}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        const picker = (event.target as HTMLElement).closest("details");
+        if (picker?.open) {
+          picker.open = false;
+          picker.querySelector("summary")?.focus();
+          event.stopPropagation();
+        }
+      }}
+    >
+      <span className="workbench-brand">{t("应用.名称")}</span>
+      <details className="toolbar-experiment" ref={experimentPicker}>
+        <summary className="toolbar-trigger" title={activeExperimentName || t("仿真控制.实验说明")}>
+          <span className="truncate">{activeExperimentName || t("仿真控制.打开实验")}</span>
+          <span aria-hidden="true">⌄</span>
+        </summary>
+        <div className="toolbar-popup experiment-picker">
+          <fieldset className="min-w-0">
+            <legend className="toolbar-caption">{t("仿真控制.本机实验")}</legend>
+            {experiment?.available?.length ? (
+              <div className="experiment-options">
+                {experiment.available.map((item) => (
+                  <label
+                    key={item.key}
+                    className="experiment-option"
+                    title={[item.name || item.key, item.error].filter(Boolean).join("\n")}
+                  >
+                    <input
+                      type="radio"
+                      className="flex-none"
+                      name="simulation-experiment"
+                      checked={selectedExperiment === item.key}
+                      disabled={experimentBusy || ran || !!item.error}
+                      onChange={() => setSelectedExperiment(item.key ?? "")}
+                    />
+                    <span className="truncate">{item.name || item.key}</span>
+                    {item.key === experiment.current ? (
+                      <span className="toolbar-caption ml-auto">{t("simulation.experiment.status.loaded")}</span>
+                    ) : null}
+                  </label>
+                ))}
+              </div>
+            ) : <p className="toolbar-caption">{t("仿真控制.无实验")}</p>}
+          </fieldset>
+          {selectedOption ? (
+            <details className="experiment-description">
+              <summary>{t("仿真控制.实验详情")}</summary>
+              <p className="break-words font-medium">{selectedOption.name || selectedOption.key}</p>
+              {selectedOption.description ? <p className="break-words text-dim">{selectedOption.description}</p> : null}
+            </details>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="toolbar-caption" title={experiment?.description}>{experimentStatusText}</span>
+            <Button
+              size="small"
+              variant="primary"
+              disabled={!canSend || experimentBusy || ran || !selectedExperiment || selectedExperiment === experiment?.current}
+              title={t("仿真控制.加载实验说明")}
+              onPress={() => void loadExperiment()}
+            >
+              {experimentBusy ? "…" : t("仿真控制.加载实验")}
+            </Button>
+          </div>
+        </div>
+      </details>
+
+      <div className="toolbar-runtime">
+        <span
+          className="toolbar-state"
+          title={state ? t(ran ? "仿真控制.暂停说明" : "仿真控制.运行说明") : undefined}
         >
-          {[0.25, 0.5, 1, 2, 4].map((multiplier) => (
-            <option key={multiplier} value={multiplier}>{`${multiplier}×`}</option>
-          ))}
-        </select>
-      </label>
-      <span className="monospace text-[0.8em] text-dim" title={state?.description}>
-        {`t=${state?.simulation_time?.toFixed(2) ?? "--"} s`}
-      </span>
+          <span className="toolbar-state-dot" data-running={ran} aria-hidden="true" />
+          {t("状态栏.物理")} · {simulationStatus}
+        </span>
+        {referenceLoading ? (
+          <span className="toolbar-caption" role="status">{t("仿真控制.等待参考数据")}</span>
+        ) : null}
+        <Button
+          className="toolbar-run"
+          variant="primary"
+          size="small"
+          disabled={!canSend || !!busy || (!ran && (experimentCompleted
+            || referenceLoading))}
+          title={experimentCompleted && !ran
+            ? t("仿真控制.实验完成说明")
+            : referenceLoading
+              ? t("仿真控制.等待参考数据")
+              : t(ran ? "仿真控制.暂停说明" : "仿真控制.运行说明")}
+          onPress={() => void execute(ran ? "pause" : "run")}
+        >
+          {busy === "run" || busy === "pause" ? "…" : t(ran ? "仿真控制.暂停" : "仿真控制.运行")}
+        </Button>
+        <Button
+          variant="secondary"
+          size="small"
+          disabled={!canSend || !!busy}
+          title={t("仿真控制.复位说明")}
+          onPress={() => void execute("reset")}
+        >
+          {busy === "reset" ? "…" : t("仿真控制.复位")}
+        </Button>
+        <details className="toolbar-settings" ref={settingsPicker}>
+          <summary className="toolbar-trigger" aria-label={t("仿真控制.仿真设置")}>
+            {t("仿真控制.设置")} <span aria-hidden="true">⌄</span>
+          </summary>
+          <div className="toolbar-popup settings-picker">
+            <label className="toolbar-setting" title={t("仿真控制.重力说明")}>
+              <span>{t("仿真控制.重力")}</span>
+              <input
+                type="checkbox"
+                checked={gravityEnabled}
+                disabled={!canSend || gravityBusy}
+                onChange={() => void toggleGravity()}
+              />
+            </label>
+            <label className="toolbar-setting" title={t("仿真控制.速度说明")}>
+              <span>{t("仿真控制.速度")}</span>
+              <select
+                className="control monospace px-1"
+                value={state?.speed_multiplier ?? 1}
+                disabled={!canSend || speedBusy}
+                onChange={(event) => void updateSpeed(Number(event.target.value))}
+              >
+                {[0.25, 0.5, 1, 2, 4].map((multiplier) => (
+                  <option key={multiplier} value={multiplier}>{multiplier}×</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </details>
+      </div>
+      {showExperimentStatus || activeExperimentName ? (
+        <div className="toolbar-experiment-status" title={experiment?.result_directory || experiment?.description}>
+          {showExperimentStatus ? <span role="status">{experimentStatusText}</span> : null}
+          {activeExperimentName ? <span className="monospace">{`${(experiment?.elapsed_s ?? 0).toFixed(2)}/${(experiment?.duration_s ?? 0).toFixed(2)} s`}</span> : null}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import copy
 import hashlib
 import importlib.util
 import json
@@ -20,19 +21,30 @@ VALUES = [None, True, False, 0, 1, -1, 0.1, 0.25, 4.0, 4.01, 3600.0, 3600.1,
           "record_waypoint", "invalid", [], [0.0], [True], ["x"], (), (1,), {},
           {"x": 0.0}, {"x": True}]
 
+NEW_FIELDS = {
+    "command.planning": {"plan_id"},
+    "experiment.state": {"run_id"},
+    "parameter.table": {"run_id", "outcomes"},
+    "planning.result": {"plan_id", "notice", "velocity_limits", "acceleration_limits", "jerk_limits"},
+    "部署": {"project", "model", "model_display_name", "algorithms", "model_sha256",
+             "revision", "export_mode"},
+}
+
 
 def digest(value):
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def validation_rows(contract):
+def validation_rows(contract, ignored=None):
     wire = contract.to_dict()
     rows = []
     for topic in wire["下行"] + wire["上行"]:
         name = topic["名"]
         payloads = [None, [], "invalid", 12, True, {}, {"not_a_field": 0}]
-        payloads.extend({field["名"]: value} for field in topic["字段"] for value in VALUES)
+        fields = [field for field in topic["字段"]
+                  if not ignored or (topic["名"], field["名"]) not in ignored]
+        payloads.extend({field["名"]: value} for field in fields for value in VALUES)
         for payload in payloads:
             try:
                 result = contract.validate(name, payload)
@@ -61,18 +73,41 @@ class ContractTests(unittest.TestCase):
         self.addCleanup(canonical.stop)
         return self.load_source("legacy/contract.py", "legacy_contract_under_test")
 
-    def test_v22_adds_tracking_and_preserves_existing_v21_payloads(self):
+    def test_v25_adds_observation_fields_and_preserves_v21_payloads(self):
         wire = self.contract.to_dict()
-        self.assertEqual(self.contract.VERSION, 22)
-        self.assertEqual(len(self.contract.ALL_TOPICS), 34)
+        self.assertEqual(self.contract.VERSION, 25)
+        self.assertEqual(len(self.contract.ALL_TOPICS), 37)
         self.assertEqual(list(wire), ["版本", "类型记号", "下行", "上行"])
         self.assertEqual(self.contract.get_topic("tracking.state").class_name, "LiveTrackingState")
-        previous = dict(wire, 版本=21)
-        previous["下行"] = [topic for topic in wire["下行"] if topic["名"] != "tracking.state"]
+        planning = next(topic for topic in wire["下行"] if topic["名"] == "planning.result")
+        self.assertTrue(NEW_FIELDS["planning.result"].issubset(
+            {field["名"] for field in planning["字段"]}))
+        deployment = next(topic for topic in wire["下行"] if topic["名"] == "部署")
+        self.assertTrue(NEW_FIELDS["部署"].issubset(
+            {field["名"] for field in deployment["字段"]}))
+        for name, expected in NEW_FIELDS.items():
+            self.assertTrue(expected.issubset({f.name for f in self.contract.get_topic(name).fields}))
+        self.assertEqual(self.contract.get_topic("command.observation").class_name, "ObservationCommand")
+        previous = copy.deepcopy(wire)
+        previous["版本"] = 21
+        previous["下行"] = [topic for topic in previous["下行"]
+                           if topic["名"] not in ("tracking.state", "reference.result")]
+        previous["上行"] = [topic for topic in previous["上行"]
+                            if topic["名"] not in ("command.reference","command.observation")]
+        for topic in previous["下行"] + previous["上行"]:
+            ignored = NEW_FIELDS.get(topic["名"], set())
+            topic["字段"] = [field for field in topic["字段"] if field["名"] not in ignored]
+            if topic["名"] == "planning.result":
+                for field in topic["字段"]:
+                    if field["名"] == "execution_status":
+                        field["说明"] = "idle / running / completed / interrupted"
         self.assertEqual(digest(previous), WIRE_V21_SHA256)
 
     def test_validation_results_match_pre_migration_snapshot(self):
-        rows = [row for row in validation_rows(self.contract) if row[0] != "tracking.state"]
+        ignored = {(topic, field) for topic, fields in NEW_FIELDS.items()
+                   for field in fields}
+        rows = [row for row in validation_rows(self.contract, ignored)
+                if row[0] not in ("tracking.state", "reference.result", "command.reference", "command.observation")]
         self.assertEqual(len(rows), 5767)
         self.assertEqual(digest(rows), VALIDATION_V21_SHA256)
 

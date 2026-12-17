@@ -905,8 +905,6 @@ export function ConsoleRecall({ onExpand: onExpand }: { onExpand: () => void }) 
       {!errorCount && !warningCount && !diagnosticError ? (
         <span className="text-dim">{t("控制台.召回.无问题")}</span>
       ) : null}
-      <span className="flex-1" />
-      <span className="text-dim text-[0.8em]">{t("控制台.展开")} (;)</span>
     </button>
   );
 }

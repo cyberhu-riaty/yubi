@@ -1,6 +1,7 @@
 // Generated from Python legacy_wire declarations. Do not edit.
 
 export const serverFieldAliases: Record<string, Record<string, string>> = {
+  "reference.result": {},
   "指标": {
     "时间": "simulation_time",
     "墙钟": "wall_clock",
@@ -115,6 +116,8 @@ export const clientFieldAliases: Record<string, Record<string, string>> = {
   "command.gravity": {},
   "command.simulation": {},
   "command.experiment": {},
+  "command.observation": {},
+  "command.reference": {},
   "命令.控制目标": {},
   "command.model": {},
   "command.algorithms": {},

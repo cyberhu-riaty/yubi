@@ -68,7 +68,7 @@ CONTENT_TYPES = {
 
 # ★ 只承诺本对端真的会发的主题。契约全文可以很长（产品有十几条），
 #   但「问题」页签会拿 `可用主题` 对账，谎称全都会发只会制造假问题。
-AVAILABLE_TOPICS = ["指标", "parameter.table", "model.state", "model.library", "project.state", "插件目录", "系统", "simulation.state"]
+AVAILABLE_TOPICS = ["指标", "parameter.table", "model.state", "model.library", "project.state", "插件目录", "系统", "simulation.state", "experiment.state"]
 
 state = {
     "重力开": False,
@@ -201,6 +201,14 @@ async def serve(connection):
     await send("model.library", model_library())
     await send("插件目录", plugin_catalog())
     await send("simulation.state", simulation_state())
+    await send("experiment.state", {
+        "current": "",
+        "status": "not_selected",
+        "available": [
+            {"key": "reference", "name": "UR10 参考实验对比", "description": "验证实验名称的布局。"},
+            {"key": "long_name", "name": "冗长的实验名称 " * 18, "description": "验证窄窗口可显示完整名称。"},
+        ],
+    })
 
     async def receive_commands():
         async for raw in connection:

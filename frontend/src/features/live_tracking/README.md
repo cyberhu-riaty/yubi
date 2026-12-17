@@ -1,3 +1,17 @@
+# 关节观测与 UR10 回放
+
+2026-12-17 的开发版使用协议 25。以下是当前接入方式，旧版接口说明保留在本文末尾作为历史记录。
+
+- 普通项目和实验由 `LiveTrackingView` 绑定当前运行及工作区。面板接收 `LiveTrackingPanelProps`、`ObservationActions` 和 `workspace`。默认显示同一关节最近 10 秒的位置和执行器力矩，分析区可看误差及速度。
+- `ObservationPlot` 按真实时间定位，缺失值断线。悬停或用方向键查看样本，拖选回看，Esc 返回。全部关节按行独立缩放。普通项目可导出最近 120 秒的运行数据。自动实验记录使用实验配置的频率。
+- `QuickTune` 等待与请求编号和运行编号都匹配的控制器回读。标线表示参数写入的仿真时间边界。暂停期间变更从恢复后第一步参与计算。
+- `useObservationPreferences` 通过 `tracking_preferences.ts` 保存工作区偏好。切换运行时重新挂载面板以清除游标和区间。UR10 使用 `ReferenceComparisonPanel` 和 `LiveTrackingChart` 保留实机存档测量与模型预测的专用语义。
+- 外壳从 `data/store.ts` 的 `useRunControls()` 读取状态、动作和原因。非 React 代码通过 `data/observation.ts` 的 `confirmedTime(state)` 取得运行段时间。修改协议后在项目根目录执行 `.venv/bin/python tools/generate_frontend_assets.py`，再执行 `npm --prefix frontend run typecheck` 和 `npm --prefix frontend run build`。
+
+---
+
+## 历史归档 · 旧版三图面板
+
 # 实时跟踪曲线面板（B 交付）
 
 > 角色：**B**（约 30%）。目录：`frontend/src/features/live_tracking/`。

@@ -1,120 +1,136 @@
-/** Bind the processed UR10 reference data and replay experiment to the panel.
- *
- * The data payload is read from the Python side; the panel remains presentation
- * only.  Switching trajectories is done through the plugin's documented
- * adjustable parameter, then a reset so playback and curves start together.
- */
-import { useEffect, useRef, useState } from "react";
+/** Bind the active replay, immutable dataset and persistent observation context. */
+import { useEffect, useState } from "react";
+import { workspaceId } from "../data/observation";
 import { commands, useStore } from "../data/store";
-import {
-  fetchReferenceDataset,
-  fetchReferenceSummary,
-  type ReferenceDataset,
-  type ReferenceSummary,
-} from "../data/reference";
+import type { ReferenceSource } from "../features/live_tracking/reference_math";
 import { ReferenceComparisonPanel } from "../features/live_tracking/ReferenceComparisonPanel";
 import { referenceComparisonLabels } from "../features/live_tracking/reference_labels";
+import {
+  clearReferenceError,
+  ensureReferenceSummary,
+  referenceIndexFromParameters,
+  referenceWorkbenchReady,
+  selectReferenceIndex,
+  setReferenceSource,
+  setSelectedReferenceJoint,
+  switchReferenceTrajectory,
+  useReferenceWorkbench,
+} from "../data/reference_workbench";
 import { useLanguage } from "./i18n";
 
-const FALLBACK_PARAMETER = "reference_replay_player·trajectory";
-
 export function ReferenceComparisonView() {
+  const workspace = useStore(workspaceId);
   const tracking = useStore((s) => s.liveTracking);
   const parameters = useStore((s) => s.parameters.data);
+  const connected = useStore((s) => s.connection === "connected");
+  const result = useStore((s) => s.referenceResult);
+  const automaticDirectory = useStore((s) => s.experiment.data?.result_directory ?? "");
   const locale = useLanguage();
   const labels = referenceComparisonLabels[locale];
+  const workbench = useReferenceWorkbench((state) => state);
+  const backendIndex = referenceIndexFromParameters(parameters);
+  const [localError, setLocalError] = useState("");
+  const [requestId, setRequestId] = useState("");
+  const [manualDirectory, setManualDirectory] = useState("");
+  const [exportBusy, setExportBusy] = useState(false);
 
-  const parameterEntry = Object.entries(parameters?.parameters ?? {}).find(
-    ([key, item]) => item?.parameter === "trajectory"
-      && (item?.plugin_id === "reference_replay_player" || key.includes("reference_replay_player")),
-  );
-  const parameterKey = parameterEntry?.[0] ?? FALLBACK_PARAMETER;
-  const backendTrajectory = Number(parameterEntry?.[1]?.value ?? 0);
-
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const initialisedFromBackend = useRef(false);
-  const [dataset, setDataset] = useState<ReferenceDataset | null>(null);
-  const [summary, setSummary] = useState<ReferenceSummary | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [fetching, setFetching] = useState(false);
-  const [error, setError] = useState("");
-
+  // The store starts the request as soon as all run identities agree.
   useEffect(() => {
-    // Adopt the persisted trajectory once.  Later parameter-table snapshots
-    // belong to the current selection and must not fight the local UI.
-    if (initialisedFromBackend.current || busy || !parameterEntry) return;
-    if (Number.isFinite(backendTrajectory) && backendTrajectory >= 0) {
-      setSelectedIndex(Math.round(backendTrajectory));
-      initialisedFromBackend.current = true;
-    }
-  }, [backendTrajectory, busy, parameterEntry]);
-
+    if (!requestId || result?.request_id !== requestId) return;
+    if (result.status === "saved") { setManualDirectory(result.directory); setExportBusy(false); }
+    else if (result.status === "error") { setLocalError(result.error); setExportBusy(false); }
+    else if (result.status === "opened") setExportBusy(false);
+  }, [result, requestId]);
+  useEffect(() => { if (!connected) setExportBusy(false); }, [connected]);
   useEffect(() => {
-    const controller = new AbortController();
-    fetchReferenceSummary(controller.signal)
-      .then((value) => setSummary(value))
-      .catch((reason: unknown) => {
-        if ((reason as { name?: string })?.name !== "AbortError") {
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      });
-    return () => controller.abort();
-  }, []);
+    setManualDirectory("");
+    setRequestId("");
+    setExportBusy(false);
+  }, [tracking.runId]);
+  useEffect(() => { if (automaticDirectory) setManualDirectory(""); }, [automaticDirectory]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setDataset(null);
-    setFetching(true);
-    setError("");
-    fetchReferenceDataset(selectedIndex, controller.signal)
-      .then((value) => {
-        if (!controller.signal.aborted) setDataset(value);
-      })
-      .catch((reason: unknown) => {
-        if ((reason as { name?: string })?.name !== "AbortError") {
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setFetching(false);
-      });
-    return () => controller.abort();
-  }, [selectedIndex]);
+  const switchTrajectory = async (next: number) => {
+    if (next === backendIndex || workbench.switching || backendIndex === null) return;
+    if (tracking.status === "running") { setLocalError(labels.selectorLocked); return; }
+    setLocalError("");
+    clearReferenceError();
+    await switchReferenceTrajectory(next);
+  };
 
-  const switchTrajectory = async (index: number) => {
-    const next = Math.max(0, Math.round(index));
-    if (next === selectedIndex || busy) return;
-    if (tracking.status === "running") {
-      setError(labels.selectorLocked);
-      return;
-    }
-    setBusy(true);
-    setError("");
+  const resultDirectory = manualDirectory || automaticDirectory;
+  const perform = async (action: "export" | "open_results",
+                        source: ReferenceSource = "archive", until = -1, joint = 0) => {
+    if (backendIndex === null || exportBusy) return;
+    const id = crypto.randomUUID();
+    setRequestId(id);
+    setExportBusy(true);
+    setLocalError("");
     try {
-      const update = await commands.updateParameters({ [parameterKey]: next });
-      if (!update.passed) throw new Error(update.description || labels.switchFailed);
-      const reset = await commands.controlSimulation("reset");
-      if (!reset.passed) throw new Error(reset.description || labels.switchFailed);
-      setSelectedIndex(next);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setBusy(false);
+      const receipt = await commands.reference({
+        action, request_id: id, index: backendIndex, source, until_s: until, joint,
+        run_id: tracking.runId, directory: resultDirectory,
+      });
+      if (!receipt.passed) throw new Error(receipt.description);
+    } catch (error) {
+      setExportBusy(false);
+      setLocalError(error instanceof Error ? error.message : String(error));
     }
   };
 
-  return (
-    <ReferenceComparisonPanel
-      dataset={dataset && dataset.index === selectedIndex ? dataset : null}
-      summary={summary}
-      selectedIndex={selectedIndex}
-      locale={locale}
-      currentTimeS={tracking.elapsedS}
-      status={tracking.status}
-      canSwitch={tracking.status !== "running" && !busy}
-      busy={busy || fetching}
-      error={error}
-      onSelect={switchTrajectory}
-    />
-  );
+  const ready = referenceWorkbenchReady(backendIndex);
+  const waiting = backendIndex !== null && !workbench.error
+    && (workbench.switching || workbench.loading || workbench.desiredIndex !== backendIndex);
+  const dataset = ready || (backendIndex !== null && workbench.dataset?.index === backendIndex
+    && !workbench.switching && !workbench.error)
+    ? workbench.dataset : null;
+  const error = localError
+    || (backendIndex === null ? (locale === 'zh' ? '找不到参考轨迹编号' : 'Reference index missing') : '')
+    || (workbench.error === "switch_failed" ? labels.switchFailed
+      : workbench.error.startsWith("load_failed:")
+        ? `${labels.loadFailed}: ${workbench.error.slice("load_failed:".length).trim()}`
+        : workbench.error)
+    || (workbench.summaryError ? `${labels.loadFailed}: ${workbench.summaryError}` : "");
+
+  if (!ready || !workbench.summary) {
+    const zh = locale === "zh";
+    return <div role="status" className="obs-wait" data-step="dataset">
+      <strong>{zh ? "UR10 实机存档回放" : "UR10 archive replay"}</strong>
+      <span>{error || (workbench.switching ? (zh ? "正在切换轨迹" : "Switching trajectory") :
+        (zh ? "正在核对参考数据" : "Verifying reference data"))}</span>
+      {error && <button disabled={!connected} onClick={() => {
+        if (workbench.summaryError) ensureReferenceSummary();
+        if (workbench.retryIndex !== null) void switchReferenceTrajectory(workbench.retryIndex, true);
+        else if (backendIndex !== null) selectReferenceIndex(backendIndex);
+        else void commands.loadExperiment("ur10_reference_replay");
+      }}>{zh ? "重试" : "Retry"}</button>}
+    </div>;
+  }
+  return <ReferenceComparisonPanel
+    workspace={workspace}
+    dataset={dataset}
+    summary={workbench.summary}
+    selectedIndex={backendIndex ?? 0}
+    locale={locale}
+    currentTimeS={tracking.elapsedS}
+    status={waiting ? "loading" : tracking.status}
+    runId={tracking.runId}
+    connected={connected}
+    canSwitch={connected && tracking.status !== "running" && !waiting && !workbench.switching
+      && backendIndex !== null}
+    busy={waiting}
+    error={error}
+    onRetry={workbench.error === "switch_failed" && workbench.retryIndex !== null
+      ? () => void switchReferenceTrajectory(workbench.retryIndex!, true) : undefined}
+    onSelect={(next) => void switchTrajectory(next)}
+    selectedJoint={workbench.selectedJoint}
+    onSelectJoint={setSelectedReferenceJoint}
+    selectedSource={backendIndex === null ? undefined : workbench.sources[backendIndex]}
+    onSelectSource={(source) => {
+      if (backendIndex !== null) setReferenceSource(backendIndex, source);
+    }}
+    resultDirectory={resultDirectory}
+    exportBusy={exportBusy}
+    onExport={(source, until, joint) => void perform("export", source, until, joint)}
+    onOpenResults={() => void perform("open_results")}
+  />;
 }

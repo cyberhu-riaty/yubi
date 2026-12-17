@@ -1,436 +1,168 @@
-/**
- * ReferenceComparisonPanel.tsx —— 六关节参考实验离线回放对比。
- *
- * 这是“参考图复现”专用面板，不替换实时仿真面板：
- *   · 数据是处理后的实机参考 MAT（实测电流/估算力矩、模型无摩擦/含摩擦、UR 目标力矩）；
- *   · 3D 机器人由 `reference_replay_player` 按同一组 q/dq 回放；
- *   · 六张图共用同一时间轴与播放游标，支持力矩/电流切换和存档/重算来源切换；
- *   · 轨迹 1、7 的独立重算接触帧差异必须明确标注，不能冒充“完全一致”。
- */
-import { useEffect, useMemo, useState } from "react";
+/** Single-joint, multi-quantity reference replay. All graphs share backend time. */
+import { useObservationPreferences } from "./useObservationPreferences";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReferenceDataset, ReferenceSummary } from "../../data/reference";
 import { LiveTrackingChart, type LiveTrackingSeries } from "./LiveTrackingChart";
-import { liveTrackingLabels } from "./labels";
-import { referenceComparisonLabels, type ReferenceComparisonLabels } from "./reference_labels";
-import type { LiveTrackingLocale } from "./labels";
+import { liveTrackingLabels, type LiveTrackingLocale } from "./labels";
+import { referenceComparisonLabels } from "./reference_labels";
+import { referenceColumn, referenceValueRange, revealedSampleCount, subtractColumns, type ReferenceSource } from "./reference_math";
+import { nearestIndex } from "./live_tracking_math";
 import type { LiveTrackingStatus } from "./types";
 import "./live_tracking.css";
-
-type Metric = "torque" | "current";
-type Source = "archive" | "recompute";
+import "./reference_comparison.css";
 
 export interface ReferenceComparisonPanelProps {
-  dataset: ReferenceDataset | null;
-  summary: ReferenceSummary | null;
-  selectedIndex: number;
-  locale: LiveTrackingLocale;
-  currentTimeS: number;
-  status: LiveTrackingStatus;
-  canSwitch: boolean;
-  busy: boolean;
-  error: string;
+  workspace: string;
+  dataset: ReferenceDataset | null; summary: ReferenceSummary | null; selectedIndex: number;
+  locale: LiveTrackingLocale; currentTimeS: number; status: LiveTrackingStatus; runId: string;
+  connected: boolean; canSwitch: boolean; busy: boolean; error: string; resultDirectory: string; exportBusy: boolean;
+  onRetry?: () => void;
   onSelect: (index: number) => void;
+  selectedJoint: number;
+  onSelectJoint: (joint: number) => void;
+  selectedSource?: ReferenceSource;
+  onSelectSource: (source: ReferenceSource) => void;
+  onExport: (source: ReferenceSource, untilS: number, joint: number) => void;
+  onOpenResults: () => void;
 }
+const number = (v: number | undefined, digits = 2) => typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits).replace(/^-0(?=\.0+$|$)/,"0") : "—";
 
-function inputColumn(dataset: ReferenceDataset | null, name: string, joint: number): Float64Array {
-  const rows = dataset?.series?.[name];
-  if (!rows || rows.length === 0) return new Float64Array(0);
-  const values = new Float64Array(rows.length);
-  for (let index = 0; index < rows.length; index += 1) {
-    const value = rows[index]?.[joint];
-    values[index] = typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
-  }
-  return values;
-}
-
-function formatNumber(value: number | undefined | null, digits = 2): string {
-  if (value === undefined || value === null || !Number.isFinite(value)) return "—";
-  return value.toFixed(digits);
-}
-
-function formatSeconds(value: number | undefined | null): string {
-  if (value === undefined || value === null || !Number.isFinite(value)) return "—";
-  return Math.abs(value) >= 100 ? value.toFixed(1) : value.toFixed(2);
-}
-
-function nearestSampleIndex(dataset: ReferenceDataset, timeS: number): number {
-  const times = dataset.time_s;
-  if (!times.length) return 0;
-  let low = 0;
-  let high = times.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (times[middle] < timeS) low = middle + 1;
-    else high = middle;
-  }
-  if (low <= 0) return 0;
-  if (low >= times.length) return times.length - 1;
-  return timeS - times[low - 1] <= times[low] - timeS ? low - 1 : low;
-}
-
-function downloadCsv(dataset: ReferenceDataset, metric: Metric, source: Source,
-                     labels: ReferenceComparisonLabels) {
-  const effectiveSource = source === "recompute" && dataset.recompute ? "recompute" : "archive";
-  const fields = metric === "torque"
-    ? [
-        ["measured_torque_Nm", labels.legendMeasured],
-        [effectiveSource === "recompute" ? "recompute_torque_friction_off_Nm" : "model_torque_friction_off_Nm", labels.legendModelOff],
-        [effectiveSource === "recompute" ? "recompute_torque_nonlinear_friction_Nm" : "model_torque_nonlinear_friction_Nm", labels.legendModelOn],
-        ["target_moment_Nm", labels.legendTarget],
-      ]
-    : [
-        ["measured_current_A", labels.legendMeasured],
-        [effectiveSource === "recompute" ? "recompute_current_friction_off_A" : "model_current_friction_off_A", labels.legendModelOff],
-        [effectiveSource === "recompute" ? "recompute_current_nonlinear_friction_A" : "model_current_nonlinear_friction_A", labels.legendModelOn],
-      ];
-  const header = ["time_s"];
-  for (const [key, label] of fields) {
-    for (let joint = 0; joint < 6; joint += 1) {
-      header.push(`${key}_J${joint + 1}_${label.replace(/,/g, "_")}`);
-    }
-  }
-  const lines = [header.join(",")];
-  for (let sample = 0; sample < dataset.sample_count; sample += 1) {
-    const row = [String(dataset.time_s[sample])];
-    for (const [key] of fields) {
-      const values = dataset.series[key];
-      for (let joint = 0; joint < 6; joint += 1) {
-        const value = values?.[sample]?.[joint];
-        row.push(typeof value === "number" && Number.isFinite(value) ? String(value) : "");
-      }
-    }
-    lines.push(row.join(","));
-  }
-  const blob = new Blob([`\ufeff${lines.join("\n")}\n`], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = labels.exportFileName(dataset.index, metric);
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-export function ReferenceComparisonPanel({
-  dataset,
-  summary,
-  selectedIndex,
-  locale,
-  currentTimeS,
-  status,
-  canSwitch,
-  busy,
-  error,
-  onSelect,
-}: ReferenceComparisonPanelProps) {
-  const labels = referenceComparisonLabels[locale];
-  const liveLabels = liveTrackingLabels[locale];
-  const [metric, setMetric] = useState<Metric>("torque");
-  const [source, setSource] = useState<Source>("archive");
+export function ReferenceComparisonPanel(p: ReferenceComparisonPanelProps) {
+  const { dataset, locale, status, busy } = p;
+  const labels = referenceComparisonLabels[locale], liveLabels = liveTrackingLabels[locale];
+  const { root, prefs, update, tool } = useObservationPreferences(p.workspace, dataset?.joint_names ?? null);
+  const joint = prefs.jointIndex;
+  const unit = prefs.angleUnit;
+  useEffect(() => { if (p.selectedJoint !== joint) p.onSelectJoint(joint); }, [joint,p.selectedJoint,p.onSelectJoint]);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
-
-  const hasRecompute = Boolean(
-    dataset?.recompute &&
-    dataset.series.recompute_torque_friction_off_Nm &&
-    dataset.series.recompute_torque_nonlinear_friction_Nm,
+  const details = useRef<HTMLDetailsElement>(null);
+  const largeChart = prefs.expandedTools.find(t => t.startsWith("large/"))?.slice(6);
+  const setLargeChart = (name: string) => update({ expandedTools: [
+    ...prefs.expandedTools.filter(t => !t.startsWith("large/")), ...(name ? ["large/" + name] : [])] });
+  const collapsed = new Set(prefs.expandedTools.filter(t => t.startsWith("closed/")).map(t => t.slice(7)));
+  const r = dataset?.recompute;
+  const correction = r?.contact_correction;
+  const hasRecompute = Boolean(dataset?.series.recompute_torque_friction_off_Nm && dataset?.series.recompute_current_friction_off_A);
+  const defaultSource = correction ? "corrected" : "archive";
+  const source = p.selectedSource;
+  const effectiveSource = (source === "recompute" && !hasRecompute) || (source === "corrected" && !correction)
+    ? defaultSource : source ?? defaultSource;
+  const boundedTime = Math.max(0, Math.min(dataset?.duration_s ?? 0, p.currentTimeS));
+  // A completed replay has revealed the whole record. Keep a tiny tolerance for
+  // an intermediate frame so partial playback never includes future samples.
+  const time = dataset && (status === "completed"
+    || Math.abs(boundedTime - dataset.duration_s) <= 1e-9)
+    ? dataset.duration_s : boundedTime;
+  const times = useMemo(() => Float64Array.from(dataset?.time_s ?? []), [dataset]);
+  const [review, setReview] = useState<{ startS: number; endS: number }>();
+  useEffect(() => setReview(undefined), [dataset?.index, p.runId]);
+  const full = useMemo(() => ({ startS: 0, endS: Math.max(0.001, dataset?.duration_s ?? 0) }), [dataset]);
+  const range = review ?? full;
+  const count = revealedSampleCount(times, time);
+  const inspect = (a: number,b: number) => {
+    if (!count) return;
+    const startS = times[Math.min(nearestIndex(times,a),count-1)];
+    const endS = times[Math.min(nearestIndex(times,b),count-1)];
+    if (endS > startS) { setReview({ startS,endS }); setHoverTime(null); }
+  };
+  useEffect(() => setHoverTime(null), [dataset?.index, p.runId, joint, effectiveSource]);
+  const column = useMemo(() => {
+    if (!dataset) return null;
+    const read = (field: string) => referenceColumn(dataset, field, joint);
+    const prefix = effectiveSource === "archive" ? "model" : effectiveSource;
+    const measured = read("measured_torque_Nm"), off = read(`${prefix}_torque_friction_off_Nm`), on = read(`${prefix}_torque_nonlinear_friction_Nm`);
+    const make = (key: string, label: string, values: Float64Array, color: string, dashed = false): LiveTrackingSeries =>
+      ({ key, label, values, colorVariable: color, dash: dashed ? [5,3] : [], marker: key === "on" ? "diamond" : key === "off" ? "square" : key === "target" ? "triangle" : "circle", lineWidth: 1.5 });
+    return {
+      torque: [make("measured",labels.legendEstimated,measured,"--tracking-ref-measured"),make("off",labels.legendModelOff,off,"--tracking-ref-model",true),make("on",labels.legendModelOn,on,"--tracking-ref-friction"),make("target",labels.legendTarget,read("target_moment_Nm"),"--tracking-ref-target",true)],
+      current: [make("measured",labels.legendMeasured,read("measured_current_A"),"--tracking-ref-measured"),make("off",labels.legendModelOff,read(`${prefix}_current_friction_off_A`),"--tracking-ref-model",true),make("on",labels.legendModelOn,read(`${prefix}_current_nonlinear_friction_A`),"--tracking-ref-friction")],
+      residual: [make("off",labels.residualOff,subtractColumns(off,measured),"--tracking-ref-model",true),make("on",labels.residualOn,subtractColumns(on,measured),"--tracking-ref-friction")],
+      position: [make("record",labels.referenceRecord,read("q_actual_rad"),"--tracking-ref-measured")],
+      velocity: [make("record",labels.referenceRecord,read("dq_actual_rad_s"),"--tracking-ref-model")],
+      acceleration: [make("record",labels.referenceRecord,read("ddq_actual_rad_s2"),"--tracking-ref-target")],
+      friction: [make("friction",labels.friction,read("friction_torque_Nm"),"--tracking-ref-friction")],
+    };
+  }, [dataset, joint, effectiveSource, labels]);
+  const scales = useMemo(() => {
+    if (!column) return null;
+    const angleScale = unit === "deg" ? 180 / Math.PI : 1;
+    return Object.fromEntries(Object.entries(column).map(([key, series]) => [key,
+      referenceValueRange(series.map(s => s.values), times, key === "current" ? 0.2 : 1,
+        ["position","velocity","acceleration"].includes(key) ? angleScale : 1, key === "residual")
+    ]));
+  }, [column, times, unit]);
+  const hover = (requested: number) => {
+    if (requested > time || !count) { setHoverTime(null); return; }
+    const index = Math.min(count - 1, nearestIndex(times, requested));
+    setHoverTime(index >= 0 ? times[index] : null);
+  };
+  const showDetails = () => { if (details.current) { details.current.open = true; details.current.scrollIntoView({ block: "start", behavior: "smooth" }); } };
+  const validation = r?.status === "match" ? labels.recomputeMatch : r?.status === "contact_sensitive" ? labels.recomputeContact : labels.recomputeUnavailable;
+  const chart = (key: keyof NonNullable<typeof column>, title: string, chartUnit: string, scale = 1) => column && (
+    <LiveTrackingChart key={key} title={title} unit={chartUnit} series={column[key]} times={times} range={range}
+      scale={scale} digits={key === "current" ? 3 : 2} includeZero minSpan={1} labels={liveLabels}
+      hoverTime={hoverTime} cursorTime={review?.endS ?? time} visibleUntilS={time} onReview={inspect} valueRange={scales?.[key]}
+      plotLeft={66} chartHeight={largeChart === key ? 280 : 128} collapsed={collapsed.has(key)}
+      actions={<span className="reference-workbench__chart-actions">
+        <button type="button" aria-label={`${title} · ${largeChart === key ? labels.restoreChart : labels.expandChart}`} disabled={collapsed.has(key)} onClick={() => setLargeChart(largeChart === key ? "" : key)}>{largeChart === key ? labels.restoreChart : labels.expandChart}</button>
+        <button type="button" aria-expanded={!collapsed.has(key)} aria-label={`${title} · ${collapsed.has(key) ? labels.showChart : labels.collapseChart}`} onClick={() => tool("closed/" + key,!collapsed.has(key))}>{collapsed.has(key) ? labels.showChart : labels.collapseChart}</button>
+      </span>}
+      onHover={hover} onHoverEnd={() => setHoverTime(null)} hasAnySamples={count > 0} />
   );
-  const effectiveSource: Source = source === "recompute" && hasRecompute ? "recompute" : "archive";
-  const duration = Math.max(0.001, dataset?.duration_s ?? 0);
-  const playbackTime = Math.max(0, Math.min(duration, currentTimeS));
-  const times = useMemo(
-    () => (dataset ? Float64Array.from(dataset.time_s) : new Float64Array(0)),
-    [dataset],
-  );
-  const range = useMemo(() => ({ startS: 0, endS: duration }), [duration]);
-
-  useEffect(() => {
-    setHoverTime(null);
-  }, [dataset?.index]);
-
-  const seriesByJoint = useMemo<LiveTrackingSeries[][]>(() => {
-    if (!dataset) return [];
-    const isTorque = metric === "torque";
-    const modelPrefix = effectiveSource === "recompute" ? "recompute" : "model";
-    const suffix = isTorque
-      ? effectiveSource === "recompute" ? "torque_friction_off_Nm" : "torque_friction_off_Nm"
-      : "current_friction_off_A";
-    const onSuffix = isTorque
-      ? effectiveSource === "recompute" ? "torque_nonlinear_friction_Nm" : "torque_nonlinear_friction_Nm"
-      : "current_nonlinear_friction_A";
-    const measuredKey = isTorque ? "measured_torque_Nm" : "measured_current_A";
-    const offKey = `${modelPrefix}_${suffix}`;
-    const onKey = `${modelPrefix}_${onSuffix}`;
-    const offLabel = effectiveSource === "recompute" ? labels.legendRecomputeOff : labels.legendModelOff;
-    const onLabel = effectiveSource === "recompute" ? labels.legendRecomputeOn : labels.legendModelOn;
-    const dash = effectiveSource === "recompute" ? [5, 3] : [];
-    const joints: LiveTrackingSeries[][] = [];
-    for (let joint = 0; joint < 6; joint += 1) {
-      const measured = inputColumn(dataset, measuredKey, joint);
-      const frictionOff = inputColumn(dataset, offKey, joint);
-      const frictionOn = inputColumn(dataset, onKey, joint);
-      const series: LiveTrackingSeries[] = [
-        {
-          key: "measured",
-          label: labels.legendMeasured,
-          values: measured,
-          colorVariable: "--tracking-ref-measured",
-          dash: [],
-          marker: "circle",
-          lineWidth: 1.25,
-        },
-        {
-          key: "model-off",
-          label: offLabel,
-          values: frictionOff,
-          colorVariable: "--tracking-ref-model",
-          dash,
-          marker: "square",
-          lineWidth: 1.05,
-        },
-        {
-          key: "model-on",
-          label: onLabel,
-          values: frictionOn,
-          colorVariable: "--tracking-ref-friction",
-          dash,
-          marker: "diamond",
-          lineWidth: 1.05,
-        },
-      ];
-      if (isTorque) {
-        series.push({
-          key: "target",
-          label: labels.legendTarget,
-          values: inputColumn(dataset, "target_moment_Nm", joint),
-          colorVariable: "--tracking-ref-target",
-          dash: [],
-          marker: "triangle",
-          lineWidth: 0.95,
-        });
-      }
-      joints.push(series);
-    }
-    return joints;
-  }, [dataset, metric, effectiveSource, labels]);
-
-  const durationText = dataset ? formatSeconds(dataset.duration_s) : "—";
-  const sampleIndex = dataset ? nearestSampleIndex(dataset, playbackTime) : 0;
-  const progress = dataset ? Math.min(100, Math.max(0, (playbackTime / duration) * 100)) : 0;
-  const recompute = dataset?.recompute;
-  const recomputeTone =
-    recompute?.status === "match"
-      ? "ok"
-      : recompute?.status === "contact_sensitive"
-        ? "warn"
-        : "info";
-  const recomputeHeadline =
-    recompute?.status === "match"
-      ? labels.recomputeMatch
-      : recompute?.status === "contact_sensitive"
-        ? labels.recomputeContact
-        : labels.recomputeUnavailable;
-  const recomputeDetail = recompute?.status === "contact_sensitive" && recompute.worst
-    ? `${labels.recomputeSummary(
-        String(recompute.bad_sample_count ?? "—"),
-        String(recompute.sample_count ?? "—"),
-        formatNumber(recompute.max_abs_diff_nm, 3),
-        formatSeconds(recompute.worst.time_s),
-        String(recompute.worst.joint),
-      )} · ${labels.contactPairs((recompute.contact_pairs ?? []).join(", "))}`
-    : "";
-
-  const options = summary?.trajectories ?? [];
-  const optionIndices = options.length
-    ? options.map((item) => item.index)
-    : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-
-  return (
-    <section
-      className="live-tracking live-tracking--reference"
-      aria-label={labels.panelAria}
-      onPointerLeave={() => setHoverTime(null)}
-    >
-      <header className="live-tracking__header live-tracking__reference-header">
-        <div className="live-tracking__title-line">
-          <h2 className="live-tracking__title">{labels.title}</h2>
-          <span className="live-tracking__mode">{labels.archived}</span>
-          <span className="live-tracking__mode live-tracking__mode--muted">{labels.offline}</span>
-          <span className="live-tracking__mode live-tracking__mode--muted">{labels.notLive}</span>
-          <span className="live-tracking__status" data-status={status} role="status">
-            <span className="live-tracking__status-dot" aria-hidden="true" />
-            {liveLabels.status[status]}
-          </span>
-        </div>
-        <div className="live-tracking__subtitle">
-          <span>{labels.currentMode}</span>
-          <span className="live-tracking__real-robot">{labels.notLive}</span>
-        </div>
-
-        <div className="live-tracking__reference-controls">
-          <label className="live-tracking__reference-field">
-            <span>{labels.trajectory}</span>
-            <select
-              className="live-tracking__select"
-              value={selectedIndex}
-              disabled={!canSwitch || busy}
-              title={!canSwitch ? labels.selectorLocked : labels.trajectory}
-              onChange={(event) => onSelect(Number(event.target.value))}
-            >
-              {optionIndices.map((index) => (
-                <option value={index} key={index}>
-                  {`Trajectory ${index}`}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="live-tracking__segmented" role="group" aria-label={labels.torque}>
-            <button
-              type="button"
-              className="live-tracking__chip"
-              aria-pressed={metric === "torque"}
-              onClick={() => setMetric("torque")}
-            >
-              {`${labels.torque} · ${labels.torqueUnit}`}
-            </button>
-            <button
-              type="button"
-              className="live-tracking__chip"
-              aria-pressed={metric === "current"}
-              onClick={() => setMetric("current")}
-            >
-              {`${labels.current} · ${labels.currentUnit}`}
-            </button>
-          </div>
-          <div className="live-tracking__segmented" role="group" aria-label={labels.sourceArchive}>
-            <button
-              type="button"
-              className="live-tracking__chip"
-              aria-pressed={effectiveSource === "archive"}
-              onClick={() => setSource("archive")}
-            >
-              {labels.sourceArchive}
-            </button>
-            <button
-              type="button"
-              className="live-tracking__chip"
-              aria-pressed={effectiveSource === "recompute"}
-              disabled={!hasRecompute}
-              title={hasRecompute ? labels.sourceRecomputeNote : labels.recomputeUnavailable}
-              onClick={() => setSource("recompute")}
-            >
-              {labels.sourceRecompute}
-            </button>
-          </div>
-          <button
-            type="button"
-            className="live-tracking__chip live-tracking__reference-export"
-            disabled={!dataset}
-            title={labels.exportHint}
-            onClick={() => {
-              if (dataset) downloadCsv(dataset, metric, effectiveSource, labels);
-            }}
-          >
-            {labels.exportCsv}
+  return <section ref={root} className="live-tracking live-tracking--reference reference-workbench" aria-label={labels.panelAria} data-status={status} onPointerLeave={() => setHoverTime(null)}>
+    <header className="reference-workbench__controls">
+      <div className="reference-workbench__title-row"><h2>{labels.title}</h2><span className="live-tracking__status" data-status={status}><span className="live-tracking__status-dot" />{liveLabels.status[status]}</span></div>
+      <div className="reference-workbench__context"><span>{labels.archived}</span><button type="button" className="reference-workbench__link" onClick={showDetails}>{labels.details} · {effectiveSource === "corrected" ? labels.correctedStatus : validation}</button></div>
+      <div className="reference-workbench__selectors">
+        <label>{labels.trajectory}<select className="live-tracking__select" value={p.selectedIndex} disabled={!p.canSwitch || busy} title={!p.canSwitch ? labels.selectorLocked : labels.trajectory} onChange={e => p.onSelect(Number(e.target.value))}>{(p.summary?.trajectories ?? []).map(o => <option key={o.index} value={o.index} disabled={!o.available}>{labels.trajectoryOption(o.index)}</option>)}</select></label>
+        <label>{labels.source}<select className="live-tracking__select" value={effectiveSource} disabled={!dataset}
+          onChange={e => {
+            const selected = e.target.value as ReferenceSource;
+            if (dataset) p.onSelectSource(selected);
+          }}>
+          {correction ? <option value="corrected">{labels.sourceCorrected}</option> : null}
+          <option value="archive">{labels.sourceArchive}</option>
+          <option value="recompute" disabled={!hasRecompute}>{labels.sourceRecompute}</option>
+        </select></label>
+        <details className="reference-workbench__result-menu"><summary>{p.exportBusy ? labels.exporting : labels.results}</summary><div>
+          <button type="button" disabled={!dataset || p.exportBusy || !p.connected || !count} onClick={() => p.onExport(effectiveSource,time,joint)}>{labels.exportSlice}</button>
+          <button type="button" disabled={!dataset || p.exportBusy || !p.connected} onClick={() => p.onExport(effectiveSource,-1,joint)}>{labels.exportFull}</button>
+          <button type="button" disabled={!p.resultDirectory || p.exportBusy || !p.connected} onClick={p.onOpenResults}>{labels.openResults}</button>
+        </div></details>
+      </div>
+      <div className="reference-workbench__time"><span>{labels.playback(number(time),number(dataset?.duration_s))}</span><span>{dataset ? labels.sample(String(count),String(dataset.sample_count)) : labels.loading}</span></div>
+      <div className="live-tracking__progress" role="progressbar" aria-label={labels.playback(number(time),number(dataset?.duration_s))} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(100*time/full.endS)}><span className="live-tracking__progress-fill" style={{ width: `${100*time/full.endS}%` }} /></div>
+      <div className="reference-workbench__joints" role="group" aria-label={labels.jointSelection}>{Array.from({ length: 6 },(_,j) => <button type="button" key={j} className="live-tracking__chip" aria-pressed={joint===j} onClick={() => update({jointIndex:j,jointName:dataset?.joint_names[j]})}>J{j+1}</button>)}</div>
+      <div className="reference-workbench__joint-name"><span title={dataset?.joint_names[joint]}>J{joint+1} · {labels.jointNames[joint]}</span>{review ? <button className="reference-workbench__link" onClick={() => { setReview(undefined); setHoverTime(null); }}>
+        {locale === "zh" ? "回看" : "Review"} {number(review.startS)} – {number(review.endS)} s · {locale === "zh" ? "回到实时" : "Go live"}
+      </button> : <span>{labels.revealNote} · {locale === "zh" ? "拖选回看" : "Drag to review"}</span>}</div>
+    </header>
+    {!p.connected ? <p className="live-tracking__notice" data-tone="danger" role="status">{labels.disconnected}</p> : null}
+    {p.error ? (
+      <p className="live-tracking__notice" data-tone="danger" role="alert">
+        <span>{p.error}</span>
+        {p.onRetry ? (
+          <button type="button" className="reference-workbench__link" onClick={p.onRetry}>
+            {labels.retrySwitch}
           </button>
-        </div>
-
-        <div className="live-tracking__reference-playback">
-          <span className="live-tracking__reference-time">
-            {labels.playback(formatSeconds(playbackTime), durationText)}
-          </span>
-          <span className="live-tracking__reference-sample">
-            {labels.sample(String(sampleIndex + 1), String(dataset?.sample_count ?? 0))}
-          </span>
-          {busy ? <span className="live-tracking__muted">{labels.selectorBusy}</span> : null}
-        </div>
-        {dataset ? (
-          <div
-            className="live-tracking__progress"
-            role="progressbar"
-            aria-label={`${labels.title} ${durationText}`}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(progress)}
-          >
-            <span
-              className="live-tracking__progress-fill"
-              style={{ width: `${progress}%` }}
-              aria-hidden="true"
-            />
-          </div>
         ) : null}
-
-        <p className="live-tracking__notice" data-tone={recomputeTone}>
-          {recomputeHeadline}
-          {recomputeDetail ? (
-            <span className="live-tracking__notice-detail">{recomputeDetail}</span>
-          ) : null}
-        </p>
-        {error ? (
-          <p className="live-tracking__notice" data-tone="danger">
-            {`${labels.loadFailed}: ${error}`}
-          </p>
-        ) : null}
-        {!dataset ? (
-          <p className="live-tracking__notice" data-tone="info">
-            {busy ? labels.loading : labels.noData}
-            {!busy ? ` ${labels.noDataHint}` : ""}
-          </p>
-        ) : (
-          <details className="live-tracking__reference-details">
-            <summary>{labels.sourceFile(dataset.source.file)}</summary>
-            <p>{labels.preprocessingNote}</p>
-            <p>{labels.rawRtdeMissing}</p>
-            <p>{labels.currentMode}</p>
-          </details>
-        )}
-      </header>
-
-      {dataset ? (
-        <>
-          <div className="live-tracking__chart-context">
-            <span className="live-tracking__chart-context-joint">
-              {`${labels.trajectory} ${dataset.index} · ${dataset.source.file}`}
-            </span>
-            <span className="live-tracking__chart-context-axis">
-              {effectiveSource === "archive" ? labels.sourceArchiveNote : labels.sourceRecomputeNote}
-            </span>
-          </div>
-          <div className="live-tracking__reference-grid">
-            {seriesByJoint.map((series, joint) => (
-              <LiveTrackingChart
-                key={`${dataset.index}-${joint}-${metric}-${effectiveSource}`}
-                title={`${labels.joint} ${joint + 1}`}
-                unit={metric === "torque" ? labels.torqueUnit : labels.currentUnit}
-                series={series}
-                times={times}
-                range={range}
-                scale={1}
-                digits={metric === "torque" ? 2 : 3}
-                includeZero
-                minSpan={1e-4}
-                labels={liveLabels}
-                hoverTime={hoverTime}
-                cursorTime={playbackTime}
-                onHover={setHoverTime}
-                hasAnySamples
-              />
-            ))}
-          </div>
-        </>
-      ) : null}
-
-      <footer className="live-tracking__footer">
-        <span className="live-tracking__hover-hint" data-active={hoverTime !== null}>
-          {hoverTime !== null
-            ? liveLabels.readoutHover(formatSeconds(hoverTime))
-            : labels.hoverHint}
-        </span>
-        <span className="live-tracking__reference-source">
-          {dataset ? labels.sourceFile(dataset.source.file) : labels.currentMode}
-        </span>
-      </footer>
-    </section>
-  );
+      </p>
+    ) : null}
+    {busy ? <p className="live-tracking__notice" role="status">{labels.loading}</p> : null}
+    {effectiveSource === "recompute" && r?.status === "contact_sensitive" ? <button type="button" className="reference-workbench__warning" onClick={showDetails}>{labels.recomputeWarning(number(r.max_abs_diff_nm,3))} · {labels.details}</button> : null}
+    {dataset && column ? <div className="reference-workbench__charts">
+      {chart("torque",labels.torque,labels.torqueUnit)}
+      {chart("current",labels.current,labels.currentUnit)}
+      <div>{chart("residual",labels.residual,labels.torqueUnit)}<p className="reference-workbench__note">{labels.residualNote}</p></div>
+      <details open={prefs.expandedTools.includes("motion")} onToggle={e => tool("motion", e.currentTarget.open)} className="reference-workbench__details"><summary>{labels.motion}</summary><div className="reference-workbench__motion-controls"><div className="live-tracking__segmented">{(["deg","rad"] as const).map(u => <button key={u} type="button" className="live-tracking__chip" aria-pressed={unit===u} onClick={() => update({angleUnit:u})}>{u}</button>)}</div></div><div className="reference-workbench__charts">{chart("position",labels.position,unit,unit==="deg"?180/Math.PI:1)}{chart("velocity",labels.velocity,`${unit}/s`,unit==="deg"?180/Math.PI:1)}{chart("acceleration",labels.acceleration,`${unit}/s²`,unit==="deg"?180/Math.PI:1)}{chart("friction",labels.friction,labels.torqueUnit)}</div></details>
+    </div> : !busy ? <p className="live-tracking__notice">{labels.noData} · {labels.noDataHint}</p> : null}
+    <details ref={details} open={prefs.expandedTools.includes("details")} onToggle={e => tool("details",e.currentTarget.open)} className="reference-workbench__details reference-workbench__data"><summary>{labels.details}</summary><div className="reference-workbench__data-content">
+      <p>{effectiveSource === "corrected" && correction ? labels.correctedNote(correction.corrected_sample_count)
+        : effectiveSource === "archive" ? labels.archiveNote : labels.recomputeNote}</p>
+      <p>{labels.preprocessingNote}</p><p>{labels.rawRtdeMissing}</p>
+      <dl><dt>{labels.sourceFileLabel}</dt><dd>{dataset?.source.file ?? "—"}</dd><dt>{labels.kt}</dt><dd>{dataset?.torque_constant_Nm_per_A.join(", ") ?? "—"}</dd><dt>{labels.model}</dt><dd>{r?.model ?? p.summary?.model ?? "—"}</dd><dt>{labels.version}</dt><dd>{r?.mujoco_version ?? "—"}</dd></dl>
+      <p>{validation}</p>{r?.worst ? <p>{labels.recomputeSummary(String(r.bad_sample_count),String(r.sample_count),number(r.max_abs_diff_nm,3),number(r.worst.time_s,3),String(r.worst.joint))}</p> : null}{r?.contact_pairs?.length ? <p>{labels.contactPairs(r.contact_pairs.join(", "))}</p> : null}
+    </div></details>
+    <footer className="reference-workbench__footer"><span>{status === "completed" ? labels.completedHint : labels.hoverHint}</span>{p.resultDirectory ? <button className="reference-workbench__link" type="button" onClick={p.onOpenResults} title={p.resultDirectory}>{labels.saved} · {labels.openResults}</button> : null}</footer>
+  </section>;
 }

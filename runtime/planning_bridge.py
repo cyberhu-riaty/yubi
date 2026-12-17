@@ -23,9 +23,13 @@ planning_bridge.py — planning commands, trajectory generation and execution st
 from __future__ import annotations
 
 import dataclasses
+import uuid
 import json
 import os
+import shutil
+import tempfile
 import time
+import uuid
 from typing import Any, Callable
 
 import numpy as np
@@ -55,6 +59,7 @@ class PlanningCommand(messages.Snapshot):
     smoothing_iterations: int = 0
     smoothing_factor: float = 0.4
     deviation_tolerance: float = 0.02
+    plan_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +104,15 @@ class PlanningResult(messages.Snapshot):
     envelope: tuple = ()
     path_axis: tuple = ()
     speed_axis: tuple = ()
+    # 提示信息：记录航点的结果、被忽略的重复姿态、模型切换导致结果清除等。
+    # 它与 reason（失败原因）分开，避免把成功的“已忽略”误当成错误。
+    notice: str = ""
+    # 本次实际采用的约束。界面据此把“结果对应的输入”和当前输入作比较，
+    # 并在视图重新挂载时恢复显式限值。
+    velocity_limits: tuple = ()
+    acceleration_limits: tuple = ()
+    jerk_limits: tuple = ()
+    plan_id: str = ""
 
 
 def _parse_waypoints(raw) -> list[list[float]]:
@@ -137,9 +151,15 @@ def _save_trajectory(report, package_root: str, project_name: str = "") -> str:
       而约束、限位来源、校验数字是**给人看的上下文**，塞进 CSV 表头会把表弄脏。
     """
     import time as _t
-    directory = os.path.join(_trajectory_directory(package_root),
-                       f"{project_name or '未命名'}_{_t.strftime('%Y%m%d_%H%M%S')}")
-    os.makedirs(directory, exist_ok=True)
+    parent = _trajectory_directory(package_root)
+    os.makedirs(parent, exist_ok=True)
+    safe_name = "".join(c for c in (project_name or "未命名")
+                        if c not in '/\\:*?"<>|').strip() or "未命名"
+    stamp = _t.strftime("%Y%m%d_%H%M%S") + f"_{_t.time_ns() % 1_000_000_000:09d}"
+    # Write into a hidden temporary directory on the same filesystem, verify the
+    # two files, then publish with one rename. A crash or a failed write never
+    # leaves a directory that looks like a complete planning result.
+    temporary = tempfile.mkdtemp(prefix=f".{safe_name}_{stamp}_", dir=parent)
     t_ = np.asarray(report.t, dtype=float)
     q = np.asarray(report.q, dtype=float)
     qd = np.asarray(report.qd, dtype=float)
@@ -157,40 +177,74 @@ def _save_trajectory(report, package_root: str, project_name: str = "") -> str:
         columns.append(f"qdd{i}")
         series.append(qdd[:, i])
     matrix = np.column_stack(series)
-    np.savetxt(os.path.join(directory, "轨迹.csv"), matrix, delimiter=",",
-               header=",".join(columns), comments="", fmt="%.9g")
+    try:
+        np.savetxt(os.path.join(temporary, "轨迹.csv"), matrix, delimiter=",",
+                   header=",".join(columns), comments="", fmt="%.9g")
 
-    metadata = {
-        "schema_version": 2,
-        "generated_at": _t.strftime("%Y-%m-%d %H:%M:%S"),
-        "source": "驭臂 · 轨迹规划",
-        "sampling": {"points": int(t_.size), "duration_s": float(report.duration_s),
-                     "grid_size": int(report.grid_size)},
-        "path": {"length": float(report.path_length), "waypoints": int(report.waypoint_count)},
-        "validation": {
-            "max_joint_velocity": float(report.max_joint_velocity),
-            "max_joint_acceleration": float(report.max_joint_acceleration),
-            "max_joint_jerk": float(report.max_joint_jerk),
-            "velocity_margin": float(report.velocity_margin),
-            "acceleration_margin": float(report.acceleration_margin),
-            "jerk_margin": float(report.jerk_margin),
-            "terminal_velocity": float(report.terminal_velocity),
-            "smoothing_deviation": float(report.smoothing_deviation),
-            "bottleneck": {"type": str(report.bottleneck_type),
-                           "joint": int(report.bottleneck_joint),
-                           "position_s": float(report.bottleneck_position)},
-        },
-        "notes": ("加加速度本版只校验不整形：峰值出现在前后向扫描的切换点，"
-                  "要做 S 曲线整形才能真限住。"),
-    }
-    with open(os.path.join(directory, "轨迹.meta.json"), "w", encoding="utf-8") as f:
-        json.dump(metadata, f, ensure_ascii=False, indent=2)
-    return directory
+        metadata = {
+            "schema_version": 2,
+            "generated_at": _t.strftime("%Y-%m-%d %H:%M:%S"),
+            "project": project_name,
+            "source": "驭臂 · 轨迹规划",
+            "sampling": {"points": int(t_.size), "duration_s": float(report.duration_s),
+                         "grid_size": int(report.grid_size)},
+            "path": {"length": float(report.path_length), "waypoints": int(report.waypoint_count)},
+            "validation": {
+                "max_joint_velocity": float(report.max_joint_velocity),
+                "max_joint_acceleration": float(report.max_joint_acceleration),
+                "max_joint_jerk": float(report.max_joint_jerk),
+                "velocity_margin": float(report.velocity_margin),
+                "acceleration_margin": float(report.acceleration_margin),
+                "jerk_margin": float(report.jerk_margin),
+                "terminal_velocity": float(report.terminal_velocity),
+                "smoothing_deviation": float(report.smoothing_deviation),
+                "bottleneck": {"type": str(report.bottleneck_type),
+                               "joint": int(report.bottleneck_joint),
+                               "position_s": float(report.bottleneck_position)},
+            },
+            "notes": ("加加速度本版只校验不整形：峰值出现在前后向扫描的切换点，"
+                      "要做 S 曲线整形才能真限住。"),
+        }
+        with open(os.path.join(temporary, "轨迹.meta.json"), "w", encoding="utf-8") as f:
+            json.dump(metadata, f, ensure_ascii=False, indent=2)
+        for name in ("轨迹.csv", "轨迹.meta.json"):
+            path = os.path.join(temporary, name)
+            if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+                raise RuntimeError(f"规划产物不完整：{name}")
+        directory = os.path.join(
+            parent, f"{safe_name}_{stamp}_{uuid.uuid4().hex[:8]}")
+        if os.path.exists(directory):
+            directory = os.path.join(
+                parent, f"{safe_name}_{stamp}_{uuid.uuid4().hex}")
+        os.rename(temporary, directory)
+        return directory
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 # ---------------------------------------------------------------------------
 # 限位推断
 # ---------------------------------------------------------------------------
+def joint_position_bounds(model) -> tuple[np.ndarray, np.ndarray]:
+    """按 qpos 地址建立位置边界；连续关节与单自由度有限位关节分开处理。"""
+    import mujoco
+    nq = int(getattr(model, "nq", 0))
+    lower = np.full(nq, -np.inf, dtype=float)
+    upper = np.full(nq, np.inf, dtype=float)
+    for joint in range(int(getattr(model, "njnt", 0))):
+        if not bool(model.jnt_limited[joint]):
+            continue
+        if int(model.jnt_type[joint]) not in (
+                int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
+            continue
+        address = int(model.jnt_qposadr[joint])
+        if 0 <= address < nq:
+            lower[address], upper[address] = (float(model.jnt_range[joint, 0]),
+                                               float(model.jnt_range[joint, 1]))
+    return lower, upper
+
+
 def infer_limits_from_model(model) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """返回 (vlim, alim, jlim, 来源说明)。
 
@@ -201,14 +255,12 @@ def infer_limits_from_model(model) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
     dof = int(getattr(model, "nq", 0))
     if dof <= 0:
         raise ValueError("模型没有自由度（nq = 0）")
-    position_range = np.asarray(getattr(model, "jnt_range", np.zeros((dof, 2))), dtype=float)
-    limited = np.asarray(getattr(model, "jnt_limited", np.zeros(dof, dtype=bool)), dtype=bool)
+    lower, upper = joint_position_bounds(model)
     travel = np.zeros(dof)
     for i in range(dof):
-        if i < position_range.shape[0] and bool(limited[i]) if i < limited.size else False:
-            lower, upper = position_range[i]
-            if np.isfinite(lower) and np.isfinite(upper) and upper > lower:
-                travel[i] = float(upper - lower)
+        low, high = float(lower[i]), float(upper[i])
+        if np.isfinite(low) and np.isfinite(high) and high > low:
+            travel[i] = float(high - low)
         if travel[i] <= 0:
             travel[i] = 2.0 * np.pi        # 没有限位声明 → 按一整圈算
     vlim = travel / 1.0                    # 1 秒走完全行程
@@ -235,16 +287,20 @@ class TrajectoryPlanner:
         self._last_command = PlanningCommand()
         self.error = ""
         self.pending_record = False        # 由仿真循环消费（见 `on_command`）
+        self._project_name = ""
         # 离线产物：规划成功就写一份，路径记在这里（界面显示的就是它）
         self.output_directory = ""
         # 执行态：轨迹存下来之后，由 `执行` 命令驱动
         self.executing = False
         self.execution_start = 0.0
         self.execution_progress = 0.0
+        self._execution_start_sim: float | None = None
+        self._last_sim_time: float | None = None
+        self._simulation_running = False
+        self._last_execution_publish = 0.0
         self._trajectory_time: np.ndarray | None = None
         self._trajectory_positions: np.ndarray | None = None
         self.execution_duration = 0.0
-        self._next_publish = 0.0
         # 上一次成功的规划：用于"换约束重规划"后的逐点对比。
         #   ★ 只有当**航点完全一致**时才对比 —— 换一批航点再比时长没有意义
         #     （路径都不同，快慢没有可比性）。
@@ -257,20 +313,70 @@ class TrajectoryPlanner:
     def receive_model(self, event) -> None:
         """拿到真实模型（换模型时也会被再调一次）。"""
         model = getattr(event, "model", None)
+        project_name = getattr(event, "project_name", "")
+        if project_name:
+            self._project_name = str(project_name)
         if model is not None:
+            changed = model is not self.model
             self.model = model
-            self.waypoints = []          # 换模型 → 自由度可能变了，旧航点作废
+            if changed:
+                # A different model invalidates every model-shaped artifact:
+                # waypoints, validation result, saved path and any armed or
+                # running execution.  Re-assembling algorithms for the same
+                # model object is not a model switch.
+                self.waypoints = []
+                self._invalidate_executable()
+                self._previous_plan = None
+                self.output_directory = ""
+                self.error = ""
+                self.latest = PlanningResult(
+                    status="idle",
+                    waypoint_count=0,
+                    dof=int(getattr(model, "nq", 0) or 0),
+                    timestamp=time.strftime("%H:%M:%S"),
+                    notice="模型已切换，旧规划已清除",
+                )
+                try:
+                    self._send(self.latest)
+                except Exception:                                     # noqa: BLE001
+                    pass
+
+    def _invalidate_executable(self) -> None:
+        """Invalidate the old executable trajectory without dropping the draft."""
+        self.executing = False
+        self.execution_progress = 0.0
+        self.execution_duration = 0.0
+        self.execution_start = 0.0
+        self._execution_start_sim = None
+        self._trajectory_time = None
+        self._trajectory_positions = None
+
+    def consume_record_request(self) -> bool:
+        """One-shot handoff from the command handler to the simulation loop."""
+        pending = bool(self.pending_record)
+        self.pending_record = False
+        return pending
 
     # ---- 记录当前姿态（由外壳调用：只有它拿得到 data）----
-    def record_waypoint(self, qpos) -> int:
-        q = [float(x) for x in np.asarray(qpos, dtype=float).ravel()]
+    def record_current_pose(self, qpos) -> tuple[int, str]:
+        q = np.asarray(qpos, dtype=float).ravel()
+        if q.size == 0 or not np.all(np.isfinite(q)):
+            return len(self.waypoints), "姿势数据无效，未记录航点"
+        q = [float(x) for x in q]
         if self.waypoints and max(abs(a - b) for a, b in zip(q, self.waypoints[-1])) < 1e-9:
-            return len(self.waypoints)         # 与上一个相同就不重复记
+            return (len(self.waypoints),
+                    f"姿态未变化，已忽略（仍为第 {len(self.waypoints)} 个航点）")
+        self._invalidate_executable()
         self.waypoints.append(q)
-        return len(self.waypoints)
+        return len(self.waypoints), f"已记录第 {len(self.waypoints)} 个航点"
+
+    def record_waypoint(self, qpos) -> int:
+        """Backward-compatible count-only entry point."""
+        return self.record_current_pose(qpos)[0]
 
     def clear_waypoints(self) -> int:
         self.waypoints = []
+        self._invalidate_executable()
         return 0
 
     # ---- 接命令 ----
@@ -282,14 +388,19 @@ class TrajectoryPlanner:
             self.plan()
         elif action == "clear_waypoints":
             self.clear_waypoints()
-            self.publish_waypoint_count()
+            self.publish_waypoint_count("航点已清空")
         elif action == "load_waypoints":
             try:
                 self.waypoints = _parse_waypoints(command.waypoints)
-                self.publish_waypoint_count()
+                self._invalidate_executable()
+                self.publish_waypoint_count(f"已载入 {len(self.waypoints)} 个航点")
             except Exception as exc:                                     # noqa: BLE001
                 print(f"⚠ 载入航点失败：{exc}", flush=True)
         elif action == "execute":
+            if command.plan_id and (not self.latest or command.plan_id != self.latest.plan_id):
+                if self.latest:
+                    self._send(dataclasses.replace(self.latest, notice="规划结果已更换，请重新确认"))
+                return False
             self.start_execution()
         elif action == "stop_execution":
             self.stop_execution("手动停止")
@@ -305,6 +416,11 @@ class TrajectoryPlanner:
 
         command = self._last_command
         is_plan_action = str(getattr(command, "action", "plan")) == "plan"
+        # Any new planning request makes the previous executable trajectory
+        # stale immediately. A rejected input must never leave the old path
+        # armed for execution.
+        self._invalidate_executable()
+        self.output_directory = ""
         try:
             self._send(PlanningResult(status="planning", timestamp=time.strftime("%H:%M:%S")))
         except Exception:                                             # noqa: BLE001
@@ -337,30 +453,66 @@ class TrajectoryPlanner:
                 payload["inverse_kinematics"] = ik_description
                 selected_waypoints = _q.tolist()
                 is_plan_action = True
+            elif is_plan_action and getattr(command, "waypoints", ()):
+                selected_waypoints = _parse_waypoints(command.waypoints)
             else:
-                selected_waypoints = (_parse_waypoints(command.waypoints)
-                          if (command.waypoints and is_plan_action and len(command.waypoints) >= 2)
-                          else self.waypoints)
+                selected_waypoints = self.waypoints
             if len(selected_waypoints) < 2:
                 raise RuntimeError(f"至少要 2 个航点（现在 {len(selected_waypoints)} 个）")
 
             W = np.asarray(selected_waypoints, dtype=float)
-            dof = W.shape[1]
+            if W.ndim != 2 or W.shape[1] == 0:
+                raise ValueError("航点必须是 (N, 关节数) 的数值表")
+            if not np.all(np.isfinite(W)):
+                raise ValueError("航点必须全部是有限数值")
+            dof = int(W.shape[1])
+            # 导入、手记、逆解共用这一份草稿：显式输入的航点立即成为后续
+            # “重新规划”的输入，不会只对本次计算有效。
+            self.waypoints = [[float(x) for x in row] for row in W]
 
-            # 限位：显式优先，否则从模型推断
-            source = "显式"
-            if len(command.velocity_limits) == dof:
-                vlim = np.asarray(command.velocity_limits, dtype=float)
-                alim = np.asarray(command.acceleration_limits, dtype=float) if len(command.acceleration_limits) == dof\
-                    else 4.0 * vlim
-                jlim = np.asarray(command.jerk_limits, dtype=float) if len(command.jerk_limits) == dof\
-                    else 20.0 * alim
+            default_v, default_a, default_j, default_note = infer_limits_from_model(self.model)
+            if default_v.size != dof:
+                raise RuntimeError(
+                    f"模型位置维度 {default_v.size} 与航点自由度 {dof} 不一致；"
+                    "当前规划器只接受与 qpos 同维的关节航点")
+
+            def pick_limit(values, label: str, default: np.ndarray) -> tuple[np.ndarray, bool]:
+                raw = tuple(values or ())
+                # 只有“没填”（空）才使用模型推算的默认值。填了但数量不对、
+                # 不是有限数或非正数，都明确失败，不能悄悄回退。
+                if not raw:
+                    return default.copy(), False
+                try:
+                    array = np.asarray(raw, dtype=float).reshape(-1)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{label}限值必须是数值") from exc
+                if array.size != dof:
+                    raise ValueError(f"{label}限值需要 {dof} 个值（收到 {array.size} 个）")
+                if not np.all(np.isfinite(array)) or np.any(array <= 0):
+                    raise ValueError(f"{label}限值必须全是正有限数值")
+                return array, True
+
+            vlim, velocity_explicit = pick_limit(command.velocity_limits, "速度", default_v)
+            alim, acceleration_explicit = pick_limit(command.acceleration_limits, "加速度", default_a)
+            jlim, jerk_explicit = pick_limit(command.jerk_limits, "加加速度", default_j)
+            explicit_flags = (velocity_explicit, acceleration_explicit, jerk_explicit)
+            if all(explicit_flags):
+                source = "显式"
+            elif any(explicit_flags):
+                labels = ("速度", "加速度", "加加速度")
+                source = "；".join(
+                    f"显式{label}" if explicit else f"{label}=模型推算（估算）"
+                    for label, explicit in zip(labels, explicit_flags))
             else:
-                vlim, alim, jlim, source = infer_limits_from_model(self.model)
-                if vlim.size != dof:
-                    vlim, alim, jlim = (np.resize(x, dof) for x in (vlim, alim, jlim))
+                source = default_note
+            qmin, qmax = joint_position_bounds(self.model)
+            payload["velocity_limits"] = tuple(float(x) for x in vlim)
+            payload["acceleration_limits"] = tuple(float(x) for x in alim)
+            payload["jerk_limits"] = tuple(float(x) for x in jlim)
 
-            report = trajectory_planning.plan_trajectory(W, trajectory_planning.TrajectoryLimits(vlim=vlim, alim=alim, jlim=jlim), trajectory_planning.PlannerOptions(
+            report = trajectory_planning.plan_trajectory(W, trajectory_planning.TrajectoryLimits(
+                vlim=vlim, alim=alim, jlim=jlim, qmin=qmin, qmax=qmax),
+                trajectory_planning.PlannerOptions(
                 grid_size=int(getattr(command, "grid_size", 2000) or 2000),
                 smoothing_iterations=int(getattr(command, "smoothing_iterations", 0) or 0),
                 smoothing_factor=float(getattr(command, "smoothing_factor", 0.4) or 0.4),
@@ -405,9 +557,9 @@ class TrajectoryPlanner:
                 self.plan_count += 1
                 # ---- 换约束重规划：与上一次同一批航点的结果对比 ----
                 #   只在**航点一致**时比；否则"变快了"只是路径不同，没有意义。
-                fingerprint = float(np.sum(np.abs(W))) + float(W.shape[1]) * 1e3
+                fingerprint = W.tobytes()
                 same_path = (self._previous_plan is not None
-                          and abs(self._previous_plan["fingerprint"] - fingerprint) < 1e-6
+                          and self._previous_plan["fingerprint"] == fingerprint
                           and self._previous_plan["waypoint_count"] == int(W.shape[0]))
                 if same_path and report.sd is not None:
                     previous = self._previous_plan
@@ -437,20 +589,25 @@ class TrajectoryPlanner:
                     "max_velocity": float(report.max_joint_velocity),
                     "constraint": str(source), "sd": np.asarray(report.sd, dtype=float),
                 }
-                try:
-                    import model_bridge as _model_bridge
-                    _project_name = str(_model_bridge.read_setting("last_project", "") or "")
-                except Exception:                                         # noqa: BLE001
-                    _project_name = ""
-                self.output_directory = _save_trajectory(report, self._package_root, _project_name)
+                # The project identity comes from this running instance's model
+                # lifecycle event, never from the shared last_project setting.
+                self.output_directory = _save_trajectory(
+                    report, self._package_root, self._project_name or "未命名")
                 # 执行用的时间序列（与 CSV 同源，不另存一份"执行用"数据）
                 self._trajectory_time = np.asarray(report.t, dtype=float)
                 self._trajectory_positions = np.asarray(report.q, dtype=float)
+                payload["plan_id"] = uuid.uuid4().hex
                 payload["output_path"] = self.output_directory or ""
         except Exception as exc:                                         # noqa: BLE001
             payload["status"] = "failed"
             payload["reason"] = f"{type(exc).__name__}: {exc}"
             self.error = str(payload["reason"])
+            # Belt and braces for the early-return paths: no half-validated or
+            # previous trajectory may remain executable after a failed plan.
+            self._invalidate_executable()
+            self.output_directory = ""
+            if "waypoint_count" not in payload:
+                payload["waypoint_count"] = len(self.waypoints)
 
         result = PlanningResult(**payload)
         self.latest = result
@@ -478,10 +635,16 @@ class TrajectoryPlanner:
             print("⚠ 执行失败：还没有成功规划过（先点「规划」）", flush=True)
             return
         self.executing = True
-        self.execution_start = time.time()
+        # The simulation clock is the only clock that advances the trajectory.
+        # Anchor on the last simulation time we actually saw; if there is none
+        # yet, the first StepEvent establishes it. While paused, data.time does
+        # not change, so waiting can never consume trajectory time.
+        self._execution_start_sim = self._last_sim_time
+        self.execution_start = float(self._last_sim_time or 0.0)
         self.execution_progress = 0.0
         self.execution_duration = float(self._trajectory_time[-1])
-        self._publish_execution("running")
+        self._last_execution_publish = 0.0
+        self._publish_execution("ready")
         print(f"▶ 开始执行轨迹：{self.execution_duration:.2f} 秒、"
               f"{self._trajectory_positions.shape[1]} 轴", flush=True)
 
@@ -489,16 +652,65 @@ class TrajectoryPlanner:
         if not self.executing:
             return
         self.executing = False
+        self._execution_start_sim = None
         print(f"⏹ 轨迹执行结束：{reason}（进度 {self.execution_progress * 100:.0f}%）", flush=True)
         self._publish_execution("completed" if self.execution_progress >= 0.999 else "interrupted")
+
+    def cancel_execution(self, reason: str = "已取消") -> None:
+        """Cancel a queued/running trajectory without discarding the plan.
+
+        Reset and model switches call this so a task waiting for Run never
+        resumes on its own after the scene has changed.
+        """
+        if not self.executing:
+            return
+        self.executing = False
+        self._execution_start_sim = None
+        print(f"⏹ 轨迹执行已取消：{reason}", flush=True)
+        self._publish_execution("idle")
+
+    def note_simulation_running(self, running: bool) -> None:
+        """Reflect pause/resume in the execution status (time still comes from sim)."""
+        self._simulation_running = bool(running)
+        if not self.executing:
+            return
+        if not running:
+            self._publish_execution("ready")
+        elif self._execution_start_sim is not None:
+            self._publish_execution("running")
 
     @messages.handler
     def on_step(self, event: messages.StepEvent) -> bool:
         """每一步把"当前时刻该在的目标"发给跟踪控制器。"""
+        try:
+            sim_time = float(event.data.time)
+        except Exception:                                             # noqa: BLE001
+            sim_time = self._last_sim_time
+        previous_sim_time = self._last_sim_time
+        if sim_time is not None:
+            self._last_sim_time = sim_time
         if not self.executing or self._trajectory_time is None:
             return False
         try:
-            elapsed = time.time() - self.execution_start
+            fresh_origin = self._execution_start_sim is None
+            if fresh_origin:
+                # First StepEvent of this armed run: establish the origin. The
+                # target is still the first sample, never a later one.
+                self._execution_start_sim = float(sim_time if sim_time is not None else 0.0)
+                self.execution_start = self._execution_start_sim
+            elapsed = max(0.0, float(sim_time if sim_time is not None else 0.0)
+                          - float(self._execution_start_sim))
+            if (not fresh_origin and elapsed <= 0.0 and self.execution_progress <= 0.0):
+                return False
+            if (not fresh_origin and previous_sim_time is not None
+                    and float(sim_time or 0.0) <= float(previous_sim_time) + 1e-12
+                    and self.execution_progress > 0.0
+                    and self.latest is not None
+                    and self.latest.execution_status == "running"):
+                # StepControl is not advancing time: the simulation is paused
+                # (even if the host has not called note_simulation_running yet).
+                self._publish_execution("ready")
+                return False
             if elapsed >= self.execution_duration:
                 # 最后一帧保持在终点，让控制器收敛，而不是"到点就撒手"
                 self.execution_progress = 1.0
@@ -509,10 +721,12 @@ class TrajectoryPlanner:
                                 for i in range(self._trajectory_positions.shape[1])])
             from ui_bridge import PanelTargetMessage
             self._send(PanelTargetMessage(ctrl_target=target))
-            # 2 Hz 播报进度（界面只需看到"走到哪了"，不需要每步一条）
+            # Wall time is only used to throttle UI updates; the motion and the
+            # hold time are both measured with the simulation clock above.
             now = time.time()
-            if now >= self._next_publish:
-                self._next_publish = now + 0.5
+            if (now >= self._last_execution_publish
+                    or (self.latest is not None and self.latest.execution_status == "ready")):
+                self._last_execution_publish = now + 0.5
                 self._publish_execution("running")
             if elapsed >= self.execution_duration + 1.0:      # 到点后再多喂 1 秒让控制器收住
                 self.stop_execution("到达终点")
@@ -525,17 +739,26 @@ class TrajectoryPlanner:
         if self.latest is None:
             return
         try:
-            self._send(dataclasses.replace(
+            updated = dataclasses.replace(
                 self.latest, execution_status=status,
-                execution_progress=float(self.execution_progress)))
+                execution_progress=float(self.execution_progress))
+            self.latest = updated
+            self._send(updated)
         except Exception:                                             # noqa: BLE001
             pass
 
-    def publish_waypoint_count(self) -> None:
+    def publish_waypoint_count(self, notice: str = "") -> None:
         """航点变化时让界面知道（用户想知道"记了几个点"）。"""
         try:
-            self._send(PlanningResult(status="idle", waypoint_count=len(self.waypoints),
-                                      timestamp=time.strftime("%H:%M:%S")))
+            result = PlanningResult(
+                status="idle",
+                waypoint_count=len(self.waypoints),
+                dof=int(getattr(self.model, "nq", 0) or 0),
+                timestamp=time.strftime("%H:%M:%S"),
+                notice=notice,
+            )
+            self.latest = result
+            self._send(result)
         except Exception:                                             # noqa: BLE001
             pass
 

@@ -29,6 +29,10 @@ export interface ReferenceRecompute {
   };
   bad_intervals?: ReferenceRecomputeInterval[];
   contact_pairs?: string[];
+  contact_correction?: {
+    excluded_body_pair: string[];
+    corrected_sample_count: number;
+  };
 }
 
 export interface ReferenceDataset {
@@ -67,7 +71,7 @@ export interface ReferenceSummary {
 const datasetCache = new Map<number, ReferenceDataset>();
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", signal });
+  const response = await fetch(url, { cache: "no-store", signal: signal ?? AbortSignal.timeout(20000) });
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try {
@@ -96,6 +100,10 @@ export async function fetchReferenceDataset(
     `/api/reference/trajectory/${normalized}?recompute=1`,
     signal,
   );
+  if (dataset.index !== normalized || !dataset.time_s?.length || !dataset.joint_names?.length
+      || dataset.sample_count !== dataset.time_s.length || !dataset.series) {
+    throw new Error("Reference dataset mismatch");
+  }
   datasetCache.set(normalized, dataset);
   return dataset;
 }

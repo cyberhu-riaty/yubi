@@ -69,7 +69,9 @@ def main() -> int:
         created: list[Path] = []
         while time.monotonic() < deadline:
             created = [p for p in output_root.glob("ur5e_pd_tracking_*")
-                       if p.resolve() not in before and (p / "metrics.json").is_file()]
+                       if p.resolve() not in before
+                       and all((p / name).is_file() for name in
+                               ("states.csv", "metrics.json", "curves.html", "experiment.json"))]
             if created:
                 break
             time.sleep(0.05)
@@ -91,4 +93,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

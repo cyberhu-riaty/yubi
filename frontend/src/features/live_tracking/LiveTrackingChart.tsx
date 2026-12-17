@@ -15,6 +15,7 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import type { LiveTrackingLabels } from "./labels";
 import {
@@ -31,6 +32,7 @@ import {
   timeTickStep,
   upperBound,
   type TimeRange,
+  type ValueRange,
 } from "./live_tracking_math";
 
 export type LiveTrackingMarker = "circle" | "square" | "diamond" | "triangle";
@@ -70,8 +72,17 @@ export interface LiveTrackingChartProps {
   hoverTime: number | null;
   /** 参考回放的播放游标时间；没有指针悬停时用它画竖线/读数。 */
   cursorTime?: number | null;
+  /** 已确认回放时间；绘制、端点和读数均不得读取其后的样本。 */
+  visibleUntilS?: number;
+  valueRange?: ValueRange;
+  plotLeft?: number;
+  chartHeight?: number;
+  actions?: ReactNode;
+  collapsed?: boolean;
   /** 把指针位置换算成仿真时间交给面板；面板负责吸附到真实采样点。 */
   onHover: (time: number) => void;
+  onHoverEnd?: () => void;
+  onReview?: (start: number, end: number) => void;
   /** 整个运行段是否有过采样（用于区分“尚无采样”和“本窗口无数据”）。 */
   hasAnySamples?: boolean;
   emptyTitle?: string;
@@ -187,6 +198,9 @@ interface DrawOptions {
   minSpan: number;
   hoverTime: number | null;
   cursorTime?: number | null;
+  visibleUntilS?: number;
+  valueRange?: ValueRange;
+  plotLeft?: number;
   labels: LiveTrackingLabels;
   hasAnySamples: boolean;
   emptyTitle?: string;
@@ -212,12 +226,12 @@ function drawChart(options: DrawOptions): CanvasLayout {
   const colorOf = (variable: string, fallback: string) =>
     computedStyle.getPropertyValue(variable).trim() || fallback;
   const compact = width < 320;
-  const fontSize = compact ? 9 : 10;
+  const fontSize = options.visibleUntilS === undefined ? (compact ? 9 : 10) : 11;
   context.fillStyle = colors.background;
   context.fillRect(0, 0, width, height);
 
   const spanS = Math.max(1e-6, range.endS - range.startS);
-  const valueRange =
+  const valueRange = options.valueRange ??
     computeValueRange(
       series.map((item) => item.values),
       times,
@@ -228,7 +242,8 @@ function drawChart(options: DrawOptions): CanvasLayout {
   const valueSpan = Math.max(1e-12, valueRange.max - valueRange.min);
 
   // 纵轴刻度文字宽度决定左边距（避免窄栏里标签被裁掉，也避免固定左边距浪费绘图区）。
-  const tickCount = 4;
+  const tickCount = options.valueRange?.tickStep
+    ? Math.max(1, Math.round(valueSpan / options.valueRange.tickStep)) : 4;
   const tickValues: number[] = [];
   const tickLabels: string[] = [];
   for (let i = 0; i <= tickCount; i += 1) {
@@ -241,10 +256,10 @@ function drawChart(options: DrawOptions): CanvasLayout {
   for (const label of tickLabels) {
     widestLabel = Math.max(widestLabel, context.measureText(label).width);
   }
-  const padLeft = Math.max(compact ? 30 : 34, Math.ceil(widestLabel) + 9);
-  const padRight = 7;
-  const padTop = 6;
-  const padBottom = 16;
+  const padLeft = options.plotLeft ?? Math.max(compact ? 30 : 34, Math.ceil(widestLabel) + 9);
+  const padRight = 10;
+  const padTop = 8;
+  const padBottom = 22;
   const plotWidth = Math.max(10, width - padLeft - padRight);
   const plotHeight = Math.max(10, height - padTop - padBottom);
 
@@ -305,7 +320,7 @@ function drawChart(options: DrawOptions): CanvasLayout {
   context.strokeRect(padLeft, padTop, plotWidth, plotHeight);
 
   const first = lowerBound(times, range.startS);
-  const last = Math.min(upperBound(times, range.endS) - 1, times.length - 1);
+  const last = Math.min(upperBound(times, Math.min(range.endS, options.visibleUntilS ?? Infinity)) - 1, times.length - 1);
   let anyFinite = false;
 
   if (first <= last) {
@@ -388,10 +403,11 @@ function drawChart(options: DrawOptions): CanvasLayout {
     }
   }
 
-  // ---- 统一悬停/播放游标：十字线 + 最近真实采样点 ----
-  const cursorTime = options.hoverTime ?? options.cursorTime ?? null;
-  if (cursorTime !== null) {
-    const index = nearestIndex(times, cursorTime);
+  // 播放线和悬停线独立；所有读数/标记只访问已揭示样本。
+  const cursors = [options.cursorTime, options.hoverTime].filter((t): t is number => t != null && t <= (options.visibleUntilS ?? Infinity));
+  for (const cursorTime of cursors) {
+    const index = Math.min(last, options.visibleUntilS !== undefined && cursorTime === options.cursorTime
+      ? upperBound(times, cursorTime) - 1 : nearestIndex(times, cursorTime));
     if (index >= 0) {
       const time = times[index];
       if (time >= range.startS - NEAREST_EPSILON && time <= range.endS + NEAREST_EPSILON) {
@@ -459,7 +475,15 @@ export function LiveTrackingChart({
   labels,
   hoverTime,
   cursorTime = null,
+  visibleUntilS,
+  valueRange,
+  plotLeft,
+  chartHeight,
+  actions,
+  collapsed = false,
   onHover,
+  onHoverEnd,
+  onReview,
   hasAnySamples = false,
   emptyTitle,
   emptyHint,
@@ -472,7 +496,7 @@ export function LiveTrackingChart({
   const [width, setWidth] = useState(320);
   const [dprVersion, setDprVersion] = useState(0);
   const themeStamp = useThemeStamp();
-  const height = width < 320 ? 128 : width < 440 ? 144 : 156;
+  const height = chartHeight ?? (width < 320 ? 128 : width < 440 ? 144 : 156);
 
   // 容器宽度跟随（拖左栏分隔条、缩放窗口时 Canvas 要跟着变，不能留白边）。
   // Retina 像素比变化时 CSS 尺寸可能不变，用 resolution 媒体查询补一次重绘。
@@ -516,7 +540,7 @@ export function LiveTrackingChart({
       window.removeEventListener("resize", measure);
       resolutionQuery?.removeEventListener("change", handleResolutionChange);
     };
-  }, []);
+  }, [collapsed]);
 
   // 每帧最多画一次：数据 20–30 Hz 更新时不会排队堆画布。
   useEffect(() => {
@@ -535,6 +559,9 @@ export function LiveTrackingChart({
         minSpan,
         hoverTime,
         cursorTime,
+        visibleUntilS,
+        valueRange,
+        plotLeft,
         labels,
         hasAnySamples,
         emptyTitle,
@@ -554,13 +581,18 @@ export function LiveTrackingChart({
     minSpan,
     hoverTime,
     cursorTime,
+    visibleUntilS,
+    valueRange,
+    plotLeft,
     labels,
     hasAnySamples,
     themeStamp,
     emptyTitle,
     emptyHint,
+    collapsed,
   ]);
 
+  const anchor = useRef<number | null>(null);
   const handlePointer = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     const layout = layoutRef.current;
     if (!layout || layout.plotWidth <= 0) return;
@@ -570,24 +602,40 @@ export function LiveTrackingChart({
       0,
       1,
     );
-    onHover(range.startS + ratio * (range.endS - range.startS));
+    const time = range.startS + ratio * (range.endS - range.startS);
+    if (onReview && event.type === "pointerdown" && event.button === 0) {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      anchor.current = Math.min(time, visibleUntilS ?? time);
+    }
+    if (onReview && event.type === "pointerup" && anchor.current !== null) {
+      const end = Math.min(time, visibleUntilS ?? time);
+      onReview(Math.min(anchor.current,end),Math.max(anchor.current,end));
+      anchor.current = null;
+      return;
+    }
+    if (visibleUntilS === undefined || time <= visibleUntilS) onHover(time);
+    else onHoverEnd?.();
   };
+
+  const visibleLast = upperBound(times, Math.min(range.endS, visibleUntilS ?? Infinity)) - 1;
 
   const hoverIndex =
     hoverTime !== null && times.length > 0
-      ? nearestIndex(times, hoverTime)
+      ? Math.min(visibleLast, nearestIndex(times, hoverTime))
       : -1;
   const hoverInRange =
-    hoverIndex >= 0 &&
+    hoverIndex >= 0 && (visibleUntilS === undefined || hoverTime! <= visibleUntilS) &&
     times[hoverIndex] >= range.startS - NEAREST_EPSILON &&
     times[hoverIndex] <= range.endS + NEAREST_EPSILON;
   const cursorIndex =
-    cursorTime !== null && times.length > 0 ? nearestIndex(times, cursorTime) : -1;
+    cursorTime !== null && times.length > 0 ? Math.min(visibleLast,
+      visibleUntilS === undefined ? nearestIndex(times, cursorTime) : upperBound(times, cursorTime) - 1) : -1;
   const cursorInRange =
     cursorIndex >= 0 &&
     times[cursorIndex] >= range.startS - NEAREST_EPSILON &&
     times[cursorIndex] <= range.endS + NEAREST_EPSILON;
-  const latestIndex = lastIndexInRange(times, range);
+  const latestIndex = visibleUntilS === undefined ? lastIndexInRange(times, range)
+    : visibleLast >= 0 && times[visibleLast] >= range.startS ? visibleLast : -1;
   const readoutIndex = hoverInRange ? hoverIndex : cursorInRange ? cursorIndex : latestIndex;
   const readoutLabel =
     hoverInRange && hoverIndex >= 0
@@ -601,7 +649,7 @@ export function LiveTrackingChart({
   const hasSampleInWindow = firstIndexInRange(times, range) >= 0;
 
   return (
-    <figure className="live-tracking__chart">
+    <figure className="live-tracking__chart" data-sample-time={times[readoutIndex]}>
       <figcaption className="live-tracking__chart-head">
         <div className="live-tracking__chart-heading">
           <span className="live-tracking__chart-title">{title}</span>
@@ -609,8 +657,9 @@ export function LiveTrackingChart({
           <span className="live-tracking__chart-readout" data-empty={!hasSampleInWindow}>
             {readoutLabel}
           </span>
+          {actions}
         </div>
-        <div className="live-tracking__legend" role="list" aria-label={labels.legend}>
+        {!collapsed ? <div className="live-tracking__legend" role="list" aria-label={labels.legend}>
           {series.map((item) => {
             const raw =
               readoutIndex >= 0 && readoutIndex < item.values.length
@@ -648,9 +697,9 @@ export function LiveTrackingChart({
             );
           })}
           {note ? <span className="live-tracking__chart-note">{note}</span> : null}
-        </div>
+        </div> : null}
       </figcaption>
-      <div className="live-tracking__canvas-wrap" ref={wrapperRef}>
+      {!collapsed ? <div className="live-tracking__canvas-wrap" ref={wrapperRef}>
         <canvas
           ref={canvasRef}
           className="live-tracking__canvas"
@@ -659,8 +708,11 @@ export function LiveTrackingChart({
           aria-label={labels.chartAria(title, unit)}
           onPointerMove={handlePointer}
           onPointerDown={handlePointer}
+          onPointerUp={handlePointer}
+          onPointerCancel={() => { anchor.current = null; onHoverEnd?.(); }}
+          onPointerLeave={onHoverEnd}
         />
-      </div>
+      </div> : null}
     </figure>
   );
 }

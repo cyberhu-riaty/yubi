@@ -263,7 +263,7 @@ export function App() {
     const keypress = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const label = target?.tagName?.toLowerCase();
-      if (label === "input" || label === "textarea" || target?.isContentEditable) return;
+      if (label === "input" || label === "textarea" || label === "select" || target?.isContentEditable) return;
       // Alt 组合留给"切控制台页签"（Alt+[ / Alt+]），普通组合键不抢
     if (e.metaKey || e.ctrlKey) return;
     if (e.altKey) {

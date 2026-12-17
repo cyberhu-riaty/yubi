@@ -5,11 +5,15 @@ import sys
 import unittest
 from pathlib import Path
 
+import mujoco
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "runtime"))
 
 from reference_replay import (  # noqa: E402
     JOINT_NAMES,
+    REFERENCE_MODEL,
     list_trajectories,
     load_trajectory,
     reference_directory,
@@ -63,10 +67,44 @@ class ReferenceReplayTests(unittest.TestCase):
         self.assertGreater(one.recompute["contact_sample_count"], 0)
         self.assertGreater(seven.recompute["contact_sample_count"], 0)
 
+    def test_contact_correction_removes_wrist_spikes_on_affected_frames(self):
+        model = mujoco.MjModel.from_xml_path(str(REFERENCE_MODEL))
+        for index in (1, 7):
+            with self.subTest(trajectory=index):
+                item = load_trajectory(index, include_recompute=True)
+                recompute = item.recompute
+                correction = recompute["contact_correction"]
+                self.assertEqual(correction["excluded_body_pair"], ["forearm_link", "wrist_2_link"])
+                self.assertEqual(correction["corrected_sample_count"], recompute["contact_sample_count"])
+                original = recompute["rigid_torque_Nm"]
+                corrected = recompute["corrected_rigid_torque_Nm"]
+                expected_delta = np.zeros_like(original)
+                data = mujoco.MjData(model)
+                for row in range(item.sample_count):
+                    data.qpos[:] = item.q_actual_rad[row]
+                    data.qvel[:] = item.dq_actual_rad_s[row]
+                    data.qacc[:] = item.ddq_actual_rad_s2[row]
+                    mujoco.mj_inverse(model, data)
+                    expected_delta[row] = data.qfrc_constraint
+                np.testing.assert_allclose(corrected - original, expected_delta, atol=1e-10, rtol=0)
+                self.assertGreater(np.max(np.abs(corrected[:, 3:5] - original[:, 3:5])), 100)
+                payload = item.payload()
+                series = payload["series"]
+                total = corrected + item.friction_torque_Nm
+                wrist_error = (total - item.actual_torque_est_Nm)[:, 3:5]
+                self.assertTrue(np.all(np.sqrt(np.mean(wrist_error**2, axis=0)) < 1.4))
+                np.testing.assert_array_equal(series["corrected_torque_nonlinear_friction_Nm"], total)
+                np.testing.assert_array_equal(series["corrected_current_nonlinear_friction_A"],
+                                              total / item.torque_constant_Nm_per_A)
+                np.testing.assert_array_equal(series["model_torque_nonlinear_friction_Nm"],
+                                              item.identified_torque_nonlinear_friction_Nm)
+                self.assertNotIn("corrected_rigid_torque_Nm", payload["recompute"])
+
     def test_noncontact_trajectories_recompute_within_tolerance(self):
         for index in (0, 2, 3, 4, 5, 6, 8, 9):
             item = load_trajectory(index, include_recompute=True)
             self.assertEqual(item.recompute["status"], "match", index)
+            self.assertNotIn("contact_correction", item.recompute)
             self.assertLessEqual(item.recompute["max_abs_diff_nm"], 1e-5)
 
 

@@ -47,6 +47,8 @@ SOURCE_MODULES = {
     "GravityState": "simulation_control",
     "SimulationControlCommand": "simulation_control",
     "ExperimentCommand": "experiment_bridge",
+    "ObservationCommand": "observation_bridge",
+    "ReferenceCommand": "reference_results",
     "ControlTargetCommand": "control_bridge",
     "ParameterUpdate": "parameter_bridge",
     "SwitchModelCommand": "model_bridge",
