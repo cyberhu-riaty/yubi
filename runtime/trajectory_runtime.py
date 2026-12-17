@@ -140,6 +140,7 @@ class JointTrajectory:
 
 _lock = threading.Lock()
 _references: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_active_targets: dict[int, tuple[np.ndarray, str]] = {}
 _visualization_key = ""
 _visualization_endpoint = ""
 _visualization_planned = np.empty((0, 3), dtype=float)
@@ -183,8 +184,39 @@ def clear_reference(data=None) -> None:
     with _lock:
         if data is None:
             _references.clear()
+            _active_targets.clear()
         else:
             _references.pop(id(data), None)
+            _active_targets.pop(id(data), None)
+
+
+def publish_active_target(data, target, source: str = "手动输入") -> None:
+    """Publish the controller's current accepted target, independent of a trajectory.
+
+    Fixed-target experiments and manual overrides do not go through
+    ``JointTrajectory``; live curves and the offline recorder still need the
+    same effective target. Both read it through ``current_effective_reference``.
+    """
+    values = np.asarray(target, dtype=float).reshape(-1).copy()
+    with _lock:
+        _active_targets[id(data)] = (values, str(source or ""))
+
+
+def current_active_target(data):
+    with _lock:
+        value = _active_targets.get(id(data))
+        if value is None:
+            return None, None, ""
+        return value[0].copy(), np.zeros_like(value[0]), value[1]
+
+
+def current_effective_reference(data):
+    """Return (qref, qvel_ref): live trajectory reference first, else active target."""
+    qpos, qvel = current_reference(data)
+    if qpos is not None:
+        return qpos, qvel
+    target, velocity, _source = current_active_target(data)
+    return target, velocity
 
 
 def cartesian_path(model, trajectory: JointTrajectory, mujoco_mod,

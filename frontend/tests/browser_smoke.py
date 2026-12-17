@@ -55,7 +55,7 @@ def find_browser() -> str:
 
 
 CHROME = find_browser()
-DEBUG_PORT = 9333
+DEBUG_PORT = int(os.environ.get("YUBI_SMOKE_CDP_PORT", "9333"))
 # 端口可用环境变量改（与假后端共用同一个变量）：真后端正在 8712 上跑时不必抢端口。
 PORT = int(os.environ.get("YUBI_TEST_PORT", os.environ.get("驭臂_测试端口", "8712")))
 URL = f"http://127.0.0.1:{PORT}/"
@@ -85,10 +85,11 @@ class Page:
         script = """
         (() => {
           const targetLabel = %s;
-          const elements = [...document.querySelectorAll('button,[role=tab],[role=switch],a,label')];
-          // 用 textContent 而不是 innerText：滚动区外/折叠区里的内容 innerText 会返回空串，
-          // 冒烟脚本会因此"找不到按钮"（踩过：外观视图在滚动区外，innerText 判成不存在）
-          const match = elements.find(e => (e.textContent||'').trim().includes(targetLabel) || (e.title||'').includes(targetLabel));
+          const elements = [...document.querySelectorAll('button,[role=tab],[role=switch],a,label,summary')]
+            .filter(e => e.getClientRects().length && !e.disabled);
+          const text = e => (e.textContent || '').trim();
+          const match = elements.find(e => text(e) === targetLabel || e.getAttribute('aria-label') === targetLabel)
+            || elements.find(e => text(e).includes(targetLabel) || (e.title || '').includes(targetLabel));
           if (!match) return false;
           match.click(); return true;
         })()
@@ -112,7 +113,7 @@ async def main(output_dir: str) -> int:
     shutil.rmtree(profile, ignore_errors=True)
 
     process = subprocess.Popen(
-        [CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
+        [CHROME, "--headless=new", "--disable-gpu", "--no-first-run",
          "--no-default-browser-check", f"--user-data-dir={profile}",
          f"--remote-debugging-port={DEBUG_PORT}", "--window-size=1440,900", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -150,7 +151,7 @@ async def main(output_dir: str) -> int:
 
             required = [
                 "驭臂",                 # 标题条
-                "自由度 nq", "执行器数 nu",
+                "自由度", "执行器",
                 "帧率",
                 "仿真时间",
                 "实时倍率",             # 系统主题里的 RTF，不是墙钟冒充的
@@ -175,21 +176,69 @@ async def main(output_dir: str) -> int:
             # ★ 模型名不写死：假后端报「冒烟测试臂」，真后端报真型号。
             #   钉死夹具名会让这套冒烟**只能对着假后端跑**，
             #   而真正要验的恰恰是"真后端的数据有没有画出来"。
-            if "显示名" not in (await P.text()):
-                failed.append("定义视图里没看到模型「显示名」行")
+            if not await P.click("模型详情") or "显示名" not in (await P.text()):
+                failed.append("定义视图的模型详情里没有显示名")
+            await P.click("模型详情")
+
+            nav_items = await P.evaluate("""
+              [...document.querySelectorAll('.activity-cell')].map(item => ({
+                name: item.getAttribute('aria-label'),
+                label: getComputedStyle(item.querySelector('.activity-label')).visibility
+              }))
+            """)
+            if not nav_items or len(nav_items) != 11 or any(not x["name"] or x["label"] != "hidden" for x in nav_items):
+                failed.append("活动栏应保留 11 项，每项有可读名称且默认只显示图标")
+            nav_rect = await P.evaluate("""
+              (() => {
+                const rect = document.querySelector('.activity-cell').getBoundingClientRect();
+                return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+              })()
+            """)
+            await P.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": nav_rect[0], "y": nav_rect[1]})
+            await asyncio.sleep(0.25)
+            visible_labels = await P.evaluate("""
+              [...document.querySelectorAll('.activity-label')]
+                .filter(label => getComputedStyle(label).visibility === 'visible')
+                .map(label => label.textContent)
+            """)
+            if visible_labels != ["定义"]:
+                failed.append(f"悬停图标时出现的标签不正确：{visible_labels}")
+            await P.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 500, "y": 200})
+
+            # 在真窄窗口查看菜单，短实验名完整，长名称保持单行并可查全名。
+            await P.call("Emulation.setDeviceMetricsOverride", {
+                "width": 320, "height": 640, "deviceScaleFactor": 1, "mobile": False,
+            })
+            await P.click("打开实验")
+            menu = await P.evaluate("""
+            (() => {
+              const popup = document.querySelector('.experiment-picker');
+              const labels = [...popup.querySelectorAll('.experiment-option > .truncate')];
+              return {
+                open: popup.closest('details').open,
+                fits: popup.getBoundingClientRect().right <= innerWidth,
+                shortFits: labels[0]?.scrollWidth <= labels[0]?.clientWidth,
+                longTruncates: labels[1]?.scrollWidth > labels[1]?.clientWidth,
+                singleLine: labels.every(label => getComputedStyle(label).whiteSpace === 'nowrap'),
+                fullName: labels[1]?.closest('label').title.trim() === labels[1]?.textContent.trim(),
+              };
+            })()
+            """)
+            if not menu or not all(menu.values()):
+                failed.append(f"实验菜单在窄窗口的布局有问题：{menu}")
+            await P.screenshot(os.path.join(output_dir, "01-实验菜单-窄屏.png"))
+            await P.click("打开实验")
+            await P.call("Emulation.setDeviceMetricsOverride", {
+                "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False,
+            })
 
             # 全局仿真控制：Pause 保持时间，Run 继续累加，Reset 才归零。
-            if not all(x in text for x in ("运行", "暂停", "复位")):
-                failed.append("中区没有完整的 Run / Pause / Reset 控件")
-            elif not await P.evaluate("""
-            (() => {
-              const group = [...document.querySelectorAll('[role=group]')]
-                .find(e => (e.getAttribute('aria-label') || '').includes('仿真控制'));
-              const button = group && [...group.querySelectorAll('button')]
-                .find(e => (e.textContent || '').trim() === '运行');
-              if (!button) return false;
-              button.click(); return true;
-            })()
+            if not await P.evaluate("""
+              (() => {
+                const button = document.querySelector('.toolbar-run');
+                if (!button || button.disabled || button.textContent.trim() !== '运行') return false;
+                button.click(); return true;
+              })()
             """):
                 failed.append("点不到仿真「运行」")
             else:
@@ -208,6 +257,7 @@ async def main(output_dir: str) -> int:
                     after_pause = await P.evaluate("window.yubi.getState().simulation.data.simulation_time")
                     if abs(float(after_pause) - float(before_pause)) > 0.05:
                         failed.append(f"Pause 后 data.time 仍在增加（{before_pause} → {after_pause}）")
+                await P.click("设置")
                 if not await P.click("复位"):
                     failed.append("点不到仿真「复位」")
                 else:
@@ -223,13 +273,7 @@ async def main(output_dir: str) -> int:
 
             # 算法配置闭环：选择只产生“待应用”，临时应用后后端回灌“当前生效”，
             # 再保存时只落盘，不应要求用户重新勾一次。
-            await P.evaluate("""
-            (() => {
-              const header = [...document.querySelectorAll('button.section-header')]
-                .find(e => e.textContent.includes('算法库'));
-              if (header) header.click();
-            })()
-            """)
+            await P.click("算法库")
             await asyncio.sleep(0.6)
             text = await P.text()
             if "算法库" not in text or "当前生效" not in text or "未保存" not in text:
@@ -293,7 +337,7 @@ async def main(output_dir: str) -> int:
             validation_text = await P.text()
             open(os.path.join(output_dir, "02-验证.txt"), "w", encoding="utf-8").write(validation_text)
             await P.screenshot(os.path.join(output_dir, "02-验证.png"))
-            for word in ["曲线（实时）", "参数表", "时间窗", "显示"]:
+            for word in ["实时曲线", "参数", "最近", "显示"]:
                 if word not in validation_text:
                     failed.append(f"验证视图里没看到「{word}」")
             # canvas 真的画了东西（不是空白）
@@ -315,7 +359,9 @@ async def main(output_dir: str) -> int:
             # command.parameters → 回执 → parameter.table 回灌后回到界面。
             #   ★ 必须用原生 setter + input 事件：直接改 `.value` 不会触发 React 的 onChange，
             #     那样测的是"我自己改的 DOM"，不是产品代码。
-            input_count = await P.evaluate("document.querySelectorAll('input.parameter-input').length")
+            if not await P.click("参数"):
+                failed.append("点不到参数页签")
+            input_count = await P.evaluate("document.querySelectorAll('section:not([hidden]) input.parameter-input').length")
             # ★ 全名从**仓库**取，不从 DOM 猜：参数表的键就是「插件名·参数名」，
             #   界面渲染用的也是它。之前从 aria-label 里正则剥后缀，
             #   结果剥出了短名（KD），后端正确地拒了命令 —— 看起来像"编辑没实现"。
@@ -370,6 +416,16 @@ async def main(output_dir: str) -> int:
                 })()
                 """ % target)
                 await asyncio.sleep(0.2)
+                await P.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": nav_rect[0], "y": nav_rect[1]})
+                await asyncio.sleep(0.25)
+                draft_survived = await P.evaluate("""
+                (() => {
+                  const input = document.querySelector('input.parameter-input');
+                  return input === document.activeElement && input.value === %s;
+                })()
+                """ % json.dumps(target))
+                if not draft_survived:
+                    failed.append("悬停活动栏后参数输入失焦或草稿发生变化")
                 await P.call("Input.dispatchKeyEvent", {
                     "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
                 })
@@ -450,8 +506,9 @@ async def main(output_dir: str) -> int:
             english_text = await P.text()
             open(os.path.join(output_dir, "06-英文.txt"), "w", encoding="utf-8").write(english_text)
             await P.screenshot(os.path.join(output_dir, "06-英文.png"))
+            english_nav = await P.evaluate("[...document.querySelectorAll('.activity-label')].map(label => label.textContent).join(' ')")
             for word in ["Define", "Deploy", "Appearance", "not connected"]:
-                if word not in english_text:
+                if word not in english_text and word not in (english_nav or ""):
                     failed.append(f"英文界面里没看到「{word}」")
 
             # 换回中文，检查 localStorage 真的记住了

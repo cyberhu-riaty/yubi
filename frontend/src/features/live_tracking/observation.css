@@ -1,0 +1,130 @@
+.obs {
+  --corner: var(--wb-radius, 9px);
+  --position: var(--wb-position, var(--palette-1));
+  --torque: var(--wb-torque, var(--palette-7));
+  --plot-height: clamp(76px,calc((var(--obs-available, 100dvh) - 340px) / 2),270px);
+  gap: min(var(--wb-gap, 7px), 7px);
+  font-variant-numeric: tabular-nums;
+}
+.obs[data-tuning=true] { --plot-height: clamp(62px,calc((var(--obs-available, 100dvh) - 414px) / 2),240px) }
+.obs[data-large=true] { position:fixed; inset:0; padding:16px; overflow:auto; background:var(--bg); z-index:100; width:auto; --plot-height:calc(50dvh - 188px) }
+.obs :is(button,select,input),.obs-wait button {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px; height:var(--wb-control-height,30px);
+  padding:0 10px; font:inherit; font-weight:550; cursor:pointer; white-space:nowrap;
+  color:var(--fg); background:var(--bg-panel); border:1px solid var(--border-strong);
+  border-radius:calc(var(--corner) * .8); box-shadow:0 1px 2px var(--shadow);
+  transition:background-color .12s, color .12s, box-shadow .12s;
+}
+.obs button:hover:not(:disabled),.obs-wait button:hover { background:var(--bg-frame-hover); color:var(--fg-link) }
+.obs button:active:not(:disabled) { transform:translateY(1px) }
+.obs button:disabled { opacity:.55; cursor:default }
+.obs :is(button[aria-expanded=true],.obs-readout button) { background:var(--sel-bg); color:var(--fg-link); border-color:transparent }
+.obs-head,.obs-line,.obs-tools,.obs-readout,.obs-foot,.obs-plot header { display:flex; align-items:center; gap:7px; min-width:0; white-space:nowrap }
+.obs-head h2 { margin:0; color:var(--fg); font-size:17px; letter-spacing:.01em; font-weight:700 }
+.obs-state { font-size:11px; background:var(--bg-frame); color:var(--fg-dim); border-radius:6px; padding:3px 7px }
+.obs-state:before { display:inline-block; content:""; width:6px; height:6px; margin-right:5px; background:currentColor; border-radius:50%; vertical-align:2px }
+.obs[data-status=running] .obs-state,.obs[data-status=completed] .obs-state {color:var(--ok); background:color-mix(in srgb,currentColor 9%,var(--bg-panel))}
+.obs .obs-state[data-alert=true],.obs-tuner [data-error=true] { color:var(--danger) }
+.obs-clock { font:600 13px var(--font-mono) }
+.obs-spacing { flex:1 }
+.obs-line,.obs-readout,.obs-foot { font-size:11.5px; color:var(--fg-dim); justify-content:space-between }
+.obs-line { margin-top:-4px; height:18px }
+.obs-line span { overflow:hidden; text-overflow:ellipsis }
+.obs-line small,.obs-plot small { font-size:11px; color:var(--fg-dim) }
+.obs-tools { justify-content:space-between; gap:5px }
+.obs-switch { display:flex; padding:3px; background:var(--bg-frame); border-radius:var(--corner); gap:1px }
+.obs-switch button { border:0; color:var(--fg-dim); padding:0 7px; height:28px; background:transparent; box-shadow:none }
+.obs-switch button[aria-pressed=true] { background:var(--bg-panel); color:var(--fg-link); box-shadow:0 1px 4px var(--shadow); font-weight:700 }
+.obs-joints { overflow-x:auto; max-width:100%; scrollbar-width:thin; margin-right:auto }
+.obs-joints button { min-width:30px; flex-shrink:0 }
+.obs .obs-joints button[aria-pressed=true],.obs .obs-primary { background:var(--accent); color:var(--fg-on-accent); box-shadow:0 2px 5px var(--shadow) }
+.obs-readout { height:22px; margin-block:-2px; overflow:hidden }
+.obs-readout :is(b,[data-cursor=true]) {color:var(--fg-link); font-weight:600}
+.obs-readout button {height:22px; padding:0 7px}
+.obs-plot,.obs-matrix,.obs-tuner,.obs-wait {
+  background:var(--bg-panel); border:1px solid var(--border); border-radius:var(--corner,10px);
+  padding:10px 12px; min-width:0; box-shadow:0 2px 4px color-mix(in srgb,var(--shadow) 50%,transparent);
+}
+.obs-plot { --trace:var(--position); position:relative }
+.obs-plot[data-field=actuatorTorqueNm] { --trace:var(--torque) }
+.obs-plot[data-field=errorRad] { --trace:var(--palette-5) }
+.obs-plot[data-field=velocityRadS] { --trace:var(--palette-6) }
+.obs-plot header { height:23px; font-size:11px; color:var(--fg-dim); gap:12px }
+.obs-plot strong { display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--fg) }
+.obs-plot header svg { color:var(--trace) }
+.obs-plot header b { font-weight:550; color:var(--fg) }
+.obs-comparison:before { content:""; display:inline-block; width:14px; border-top:2px dashed currentColor; vertical-align:3px; margin-right:4px }
+.obs-plot output { margin-left:auto; color:var(--fg); font:650 17px var(--font-mono) }
+.obs-plot small { font:500 11px var(--font-ui) }
+.obs-graph {
+  position:relative; height:var(--plot-height); margin:12px 6px 19px 60px; color:var(--trace);
+  border:1px solid var(--plot-grid); user-select:none; cursor:crosshair; touch-action:pan-y;
+  background:linear-gradient(to right,var(--plot-grid) 1px,transparent 1px) 0 0/25% 100%,
+    linear-gradient(var(--plot-grid) 1px,transparent 1px) 0 0/100% 25%,var(--plot-bg);
+}
+.obs-graph>* { pointer-events:none; position:absolute }
+.obs-traces { inset:0; width:100%; height:100% }
+.obs-y,.obs-x,.obs-none { color:var(--fg-dim); font:10.5px var(--font-mono); white-space:nowrap }
+.obs-y { right:calc(100% + 7px); transform:translateY(-50%) }
+.obs-x { top:calc(100% + 5px) }
+.obs-none { top:50%; left:50%; transform:translate(-50%,-50%) }
+.obs-cursor,.obs-mark,.obs-drag { top:0; bottom:0 }
+.obs-cursor[data-active=true] { border-left:1px dashed var(--fg-dim) }
+.obs-cursor i { position:absolute; transform:translate(-50%,-50%); width:9px; height:9px; border-radius:50%; background:currentColor; border:1.5px solid var(--plot-bg) }
+.obs-mark { border-left:1.5px dashed var(--palette-5) }
+.obs-mark span { display:block; font:10px var(--font-mono); background:var(--bg-frame); color:var(--fg); padding:2px 4px; border-radius:4px }
+.obs-drag { background:var(--plot-sel) }
+.obs-tuner { display:grid; grid-template-columns:minmax(0,1fr) minmax(60px,.65fr) auto auto; gap:4px; padding:7px; background:var(--bg-frame) }
+.obs-tuner :is(input,select) { min-width:0; width:100%; padding:0 5px; cursor:auto }
+.obs-tuner [role=status] { grid-column:1/-1; color:var(--fg-dim); font-size:11px; line-height:16px; min-height:16px }
+.obs-tuner input[aria-invalid=true] { border-color:var(--danger) }
+.obs-message { overflow-wrap:anywhere; user-select:text }
+.obs-matrix { padding:6px 9px }
+.obs-matrix header,.obs-row { display:grid; grid-template-columns:32px repeat(2,minmax(0,1fr)); align-items:center; gap:6px }
+.obs-matrix header { text-align:center; padding-bottom:4px }
+.obs-row { border-top:1px solid var(--border) }
+.obs-row button { padding:0; box-shadow:none; color:var(--fg-link); border:0; background:var(--bg-frame) }
+.obs-row .obs-plot { border:none; box-shadow:none; padding:0 }
+.obs-row .obs-graph { height:clamp(32px,calc((100dvh - 532px)/6),104px); margin:13px 5px 18px 47px }
+.obs-row .obs-y,.obs-row .obs-x { font-size:9px }
+.obs-row .obs-y { right:calc(100% + 3px) }
+.obs-mini-value { position:absolute; top:2px; right:6px; font:600 10px var(--font-mono); background:var(--plot-legend-bg) }
+.obs-wait { display:flex; flex-direction:column; align-items:flex-start; gap:10px; font-size:13px; color:var(--fg-dim) }
+.obs-wait strong {color:var(--fg);font-size:16px}
+@container (max-width:490px) {
+  .obs-tools button { padding-inline:5px; font-size:11.5px }
+  .obs-joints button { min-width:26px }
+  .obs-plot header { gap:7px }
+  .obs-plot output { font-size:15px }
+  .obs-plot { padding-inline:9px }
+  .obs-plot header output small:first-child { display:none }
+  .obs-head button { padding-inline:7px }
+}
+@container (max-width:385px) {
+  .obs-head h2 { font-size:14px }
+  .obs-head button svg,.obs-comparison:before,.obs-plot strong svg { display:none }
+  .obs-tools { flex-wrap:wrap }
+  .obs-plot header { flex-wrap:wrap; height:44px; align-content:space-between }
+  .obs-plot header strong { width:100% }
+  .obs-plot header output { position:absolute; right:9px; top:9px }
+  .obs-joints { width:100% }
+  .obs-joints button { flex:1 }
+  .obs-plot header { row-gap:2px }
+  .obs-head { gap:4px }
+}
+@container (max-width: 385px) {
+  .obs-x[data-minor=true] { display:none }
+  .obs-readout,.obs-line { font-size:10.5px }
+  .obs-tuner button { padding-inline:5px }
+  .obs-tuner [role=status] { font-size:10.5px }
+  .obs-row .obs-graph { margin-left:5px }
+  .obs-row .obs-y { display:none }
+}
+
+.obs[data-large=true] > * { flex-shrink:0 }
+.obs-graph .obs-mark { pointer-events:auto; cursor:help }
+.obs-graph .obs-mark span { pointer-events:none }
+@container (max-width:385px) {
+  .obs-plot { --plot-height:clamp(65px,calc((var(--obs-available,100dvh) - 408px) / 2),245px) }
+  .obs[data-tuning=true] .obs-plot { --plot-height:clamp(54px,calc((var(--obs-available,100dvh) - 501px) / 2),200px) }
+}

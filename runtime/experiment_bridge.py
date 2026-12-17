@@ -28,6 +28,7 @@ class ExperimentCommand(messages.Snapshot):
 class ExperimentState(messages.Snapshot):
     """Latest experiment state published to the workbench."""
 
+    run_id: str = ""
     current: str = ""
     name: str = ""
     status: str = "not_selected"
@@ -81,6 +82,9 @@ class ExperimentRunner:
         self._next_publish_wall_time = 0.0
         self._available = self._read_available()
         self._tracking_revision = 0
+        from observation_bridge import SnapshotSampler
+        self._sampler = SnapshotSampler()
+        self.run_id = ""
 
     def tracking_context(self):
         """Read-only identity and time origin for the independent display stream."""
@@ -109,6 +113,7 @@ class ExperimentRunner:
     def receive_model(self, event) -> None:
         new_model = getattr(event, "model", None)
         if new_model is not self._model:
+            self.run_id = ""
             self._tracking_revision += 1
             self._recorder = None
             self._start_simulation_time = float(getattr(getattr(event, "data", None), "time", 0.0))
@@ -136,6 +141,7 @@ class ExperimentRunner:
             self._description = reason
             self.publish(force=True)
             return False
+        self.run_id = ""
         self._experiment = experiment
         self._tracking_revision += 1
         self._recorder = None
@@ -148,9 +154,11 @@ class ExperimentRunner:
 
     @messages.handler
     def on_simulation_command(self, command: SimulationControlCommand) -> bool:
+        action = str(getattr(command, "action", "pause") or "pause")
+        if action in ("复位", "reset"):
+            self.run_id = ""
         if self._experiment is None:
             return False
-        action = str(getattr(command, "action", "pause") or "pause")
         if action in ("运行", "run"):
             if self._status == "completed":
                 self._description = "实验已完成；请先复位或重新加载再运行"
@@ -190,8 +198,12 @@ class ExperimentRunner:
             return False
         self._record_current_state()
         elapsed = max(0.0, float(event.data.time) - self._start_simulation_time)
-        if elapsed + 1e-12 >= self._experiment.duration:
+        duration = self._current_duration()
+        if elapsed + 1e-12 >= duration:
             self._pause()
+            self._status = "saving"
+            self._description = "正在保存本次运行"
+            self.publish(force=True)
             try:
                 output = self._recorder.export()
                 self._result_directory = str(output)
@@ -211,8 +223,8 @@ class ExperimentRunner:
         if self._recorder is None or self._data is None:
             return
         try:
-            from trajectory_runtime import current_reference
-            target_qpos, target_qvel = current_reference(self._data)
+            from trajectory_runtime import current_effective_reference
+            target_qpos, target_qvel = current_effective_reference(self._data)
         except Exception:                                             # noqa: BLE001
             target_qpos, target_qvel = None, None
         joint_names = []
@@ -229,7 +241,14 @@ class ExperimentRunner:
                 ]
             except Exception:                                         # noqa: BLE001
                 joint_names = []
+        from reference_replay import replay_state
+        reference = replay_state(self._data) if self._experiment and self._experiment.trajectory.get("type") == "reference_playback" else None
         self._recorder.observe(SimpleNamespace(
+            tracking_run_id=self.run_id,
+            trajectory_start_time=self._start_simulation_time,
+            **self._sampler.fields(self._model, self._data, target_qpos),
+            reference_index=reference["index"] if reference else None,
+            reference_run_id=reference.get("run_id", "") if reference else "",
             time=float(self._data.time),
             qpos=self._data.qpos,
             qvel=self._data.qvel,
@@ -239,6 +258,14 @@ class ExperimentRunner:
             ctrlrange=ctrlrange,
             joint_names=joint_names,
         ))
+
+    def _current_duration(self) -> float:
+        if self._experiment and self._experiment.trajectory.get("type") == "reference_playback":
+            from reference_replay import replay_state
+            current = replay_state(self._data)
+            if current:
+                return current["duration_s"]
+        return self._experiment.duration if self._experiment else 0.0
 
     def publish(self, force: bool = False) -> None:
         now = time.perf_counter()
@@ -253,6 +280,7 @@ class ExperimentRunner:
                 float(getattr(self._data, "time", 0.0)) - self._start_simulation_time,
             )
         self._send(ExperimentState(
+            run_id=self.run_id,
             current=experiment.key if experiment else "",
             name=experiment.name if experiment else "",
             status=self._status,
@@ -260,7 +288,7 @@ class ExperimentRunner:
             model=experiment.model if experiment else "",
             project=experiment.project if experiment else "",
             controllers=list(experiment.controllers) if experiment else [],
-            duration_s=experiment.duration if experiment else 0.0,
+            duration_s=self._current_duration(),
             elapsed_s=elapsed,
             result_directory=self._result_directory,
             description=self._description,

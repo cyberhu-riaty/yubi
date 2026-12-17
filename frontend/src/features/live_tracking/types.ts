@@ -1,16 +1,10 @@
-/**
- * UR10 实时跟踪面板的固定展示接口 v1。
- *
- * 本文件按《UR10 实时跟踪双 AI 协作方案》第 5 节**原样复制**：
- * 这是 A（数据适配层）到 B（面板）的展示接口，不是 WebSocket 消息结构。
- * B 不重新设计字段；字段名、单位、可空性与语义均以协作方案为准。
- */
-
+/** Read-only plot data. Editing and export are passed separately as ObservationActions. */
 export type NullableJointVector = readonly (number | null)[];
 
 export interface LiveTrackingSample {
   /** 从本运行段开始计算的仿真时间，单位秒，首个有效点可为 0。 */
   elapsedS: number;
+  simulationTimeS?: number | null;
   /** 以下向量与 jointNames 一一对应，长度必须一致。 */
   positionRad: NullableJointVector;
   referenceRad: NullableJointVector;

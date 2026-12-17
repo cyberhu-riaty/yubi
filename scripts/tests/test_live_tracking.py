@@ -10,7 +10,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "runtime"))
 from live_tracking_bridge import LiveTrackingPublisher  # noqa: E402
-from trajectory_runtime import TrajectorySample, publish_reference, clear_reference  # noqa: E402
+from trajectory_runtime import (  # noqa: E402
+    TrajectorySample,
+    clear_reference,
+    publish_active_target,
+    publish_reference,
+)
 
 
 class TrackingTests(unittest.TestCase):
@@ -87,6 +92,73 @@ class TrackingTests(unittest.TestCase):
             last = self.emit(i * .05 + .1)
         self.assertEqual(len(last.samples), 100)
         self.assertGreater(last.samples[0]["sample_index"], 1)
+
+    def test_ordinary_project_samples_without_an_experiment(self):
+        self.context[0] = None
+        self.context[3] = "not_selected"
+        clear_reference(self.data)
+        self.data.time = 0.25
+        self.data.qvel[6] = 0.3
+        self.data.qvel[0] = 99.0
+        frame = self.emit(0)
+        self.assertEqual(frame.status, "running")
+        self.assertEqual(frame.experiment_name, "")
+        self.assertIsNone(frame.duration_s)
+        self.assertEqual(frame.elapsed_s, 0.25)
+        self.assertEqual(len(frame.samples), 1)
+        point = frame.samples[0]
+        self.assertEqual(point["elapsed_s"], 0.25)
+        self.assertEqual(point["simulation_time_s"], 0.25)
+        self.assertEqual(point["source"], "project")
+        self.assertEqual(point["position_rad"], [0.1])
+        self.assertEqual(point["reference_rad"], [None], "no target must be null, not zero")
+        self.assertEqual(point["error_rad"], [None])
+        self.assertEqual(point["velocity_rad_s"], [0.3], "dof address, not qpos address")
+        self.assertEqual(point["control_input"], [0.3])
+        self.assertAlmostEqual(point["actuator_torque_nm"][0], 2.0)
+        self.assertNotEqual(point["actuator_torque_nm"][0], point["control_input"][0])
+
+        # The run is now paused: the time and the tail stay where they were.
+        self.simulation.running = False
+        paused = self.emit(0.1)
+        self.assertEqual(paused.status, "paused")
+        self.assertEqual(paused.samples, frame.samples)
+        self.assertEqual(paused.elapsed_s, 0.25)
+
+        # Reset starts a brand-new run at simulation time 0 and clears old samples.
+        self.simulation.reset_count = 1
+        self.data.time = 0
+        reset = self.emit(0.3)
+        self.assertNotEqual(reset.run_id, frame.run_id)
+        self.assertEqual(reset.status, "ready")
+        self.assertEqual(len(reset.samples), 1)
+        self.assertEqual(reset.samples[0]["sample_index"], 1)
+        self.assertEqual(reset.samples[0]["elapsed_s"], 0)
+        self.assertEqual(reset.elapsed_s, 0)
+
+    def test_ordinary_project_uses_an_effective_target_when_one_exists(self):
+        self.context[0] = None
+        self.context[3] = "not_selected"
+        clear_reference(self.data)
+        target = self.data.qpos.copy()
+        target[7] = 0.4
+        publish_active_target(self.data, target, "手动输入")
+        self.data.time = 0.5
+        frame = self.emit(0)
+        point = frame.samples[-1]
+        self.assertEqual(point["reference_rad"], [0.4])
+        self.assertAlmostEqual(point["error_rad"][0], 0.3)
+        self.assertEqual(point["source"], "project")
+
+    def test_ordinary_project_missing_reading_stays_null(self):
+        self.context[0] = None
+        self.context[3] = "not_selected"
+        clear_reference(self.data)
+        self.data.qpos[7] = np.nan
+        self.data.time = 0.1
+        frame = self.emit(0)
+        self.assertEqual(frame.samples[-1]["position_rad"], [None])
+        self.assertEqual(frame.samples[-1]["error_rad"], [None])
 
 
 if __name__ == "__main__":

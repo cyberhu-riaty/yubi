@@ -11,13 +11,12 @@
  *   · 换模型走"发出 → 等回执 → 写控制台 + 提示"，不搞"点了就算成功"。
  *
  * 布局取舍（响应工程师的"左栏太挤"）：
- *   · 模型、项目两块默认展开；资产库/算法库/换模型默认收起。
+ *   · 模型、项目与算法、关节目标先显示摘要，详细操作按需打开。
  *   · 装配报告是 `<details>`，默认收起；顶部兼容性提示只显示结论与下一步。
  *   · 模型/项目字段用两列表格；长路径、长状态截断并提供完整内容。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ValueTable, formatValue, type ValueRow } from "../components/DataTable";
-import { CollapsibleSection } from "../components/CollapsibleSection";
 import { Button } from "../components/Button";
 import { Tag } from "../components/Badge";
 import { PathValue } from "../components/PathValue";
@@ -49,25 +48,13 @@ function ModelState({ state: state }: { state?: string }) {
 }
 
 /** 顶部的兼容性提示：只显示报告里真的写了「不兼容」的行 */
-function CompatibilityHint({ rows: rows, onInspect: onInspect }: { rows: string[]; onInspect: () => void }) {
+function CompatibilityHint({ onInspect }: { onInspect: () => void }) {
   const t = useTranslation();
   return (
     <div className="compatibility-bar" role="alert">
       <div className="flex flex-wrap items-center gap-1.5">
         <Tag tone="warning">! {t("定义.兼容性")}</Tag>
         <span className="compatibility-title">{t("定义.兼容性.标题")}</span>
-      </div>
-      <ul className="mt-1.5 space-y-0.5 text-[0.82em]">
-        {rows.map((row) => (
-          <li key={row} className="break-all">
-            {row.replace(/^[-·]\s*/, "")}
-          </li>
-        ))}
-      </ul>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.8em] text-dim">
-        <span>{t("定义.兼容性.影响")}</span>
-        <span aria-hidden="true">·</span>
-        <span>{t("定义.兼容性.下一步")}</span>
       </div>
       <div className="mt-1.5">
         <Button size="small" variant="ghost" onPress={onInspect}>
@@ -93,21 +80,20 @@ export function DefineView() {
   const [displayName, setDisplayName] = useState("");
   const [busy, setBusy] = useState(false);
   const [algorithmsBusy, setAlgorithmsBusy] = useState<"应用" | "保存" | null>(null);
-  const [ReceiptBar, setReceipt] = useState<CommandReceipt | null>(null);
+  const [modelReceipt, setReceipt] = useState<CommandReceipt | null>(null);
   const [algorithmReceipt, setAlgorithmReceipt] = useState<CommandReceipt | null>(null);
   const [targetReceipt, setTargetReceipt] = useState<CommandReceipt | null>(null);
   const [targetBusy, setTargetBusy] = useState(false);
   const [targetDraft, setTargetDraft] = useState<string[]>([]);
   const [reportOpen, setReportOpen] = useState(false);
-  // 定义页采用固定式手风琴：区块标题始终可见，一次只展开一个内容区。
-  // 内容较长时只在展开区内部滚动，避免整个“定义”页面上下移动。
-  type DefinitionSection = "模型" | "项目" | "控制" | "资产" | "算法" | "换模型";
-  const [currentSection, setCurrentSection] = useState<DefinitionSection | null>("模型");
-  const controlSection = (section: DefinitionSection) => ({
-    open: currentSection === section,
-    onOpenChange: (open: boolean) => {
-      setCurrentSection(open ? section : null);
-    },
+  type DefinitionSection = "模型" | "项目" | "控制" | "选模型" | "算法";
+  const [currentSection, setCurrentSection] = useState<DefinitionSection | null>(null);
+  const [pickByPath, setPickByPath] = useState(false);
+  const detailId = useId();
+  const sectionButton = (section: DefinitionSection) => ({
+    "aria-expanded": currentSection === section,
+    "aria-controls": currentSection === section ? detailId : undefined,
+    onPress: () => setCurrentSection((previous) => previous === section ? null : section),
   });
 
   const backendTargetKey = (control?.target ?? []).join("|");
@@ -270,378 +256,398 @@ export function DefineView() {
 
   const noAlgorithms = (project?.algorithms?.length ?? 0) === 0;
 
+  const modelName = model?.current_display_name || model?.current_path || t("定义.概览.无模型");
+  const hasRobot = (model?.dof ?? 0) > 0;
+  const projectName = project?.project
+    || (hasRobot ? t("定义.概览.无项目名") : t("定义.概览.未选择机械臂"));
+  const jointCount = control?.joint_names?.length ?? 0;
+  const dimensionMismatch = model?.dof !== undefined && model.actuator_count !== undefined
+    && model.dof !== model.actuator_count;
+  const modelStatusFailed = !!model?.status && /^✗|失败|错误|不可用/.test(model.status);
+  const activeController = project?.active_controller;
+
   return (
-    <div className="define-page-fixed">
-      {incompatibilityRow.length ? <CompatibilityHint rows={incompatibilityRow} onInspect={openReport} /> : null}
-
-      <CollapsibleSection
-        title={t("定义.当前模型")}
-        {...controlSection("模型")}
-        badge={
-          model ? (
-            <span className="flex items-center gap-1.5">
-              {model.dof !== undefined && model.actuator_count !== undefined && model.dof !== model.actuator_count ? (
-                <Tag tone="warning" title={t("定义.nqnu.说明")}>! nq≠nu</Tag>
-              ) : null}
-              <span className="monospace">{model.dof === undefined ? "" : `${model.dof} DoF`}</span>
-            </span>
-          ) : (
-            <Tag tone="notice">{t("通用.未接入")}</Tag>
-          )
-        }
-      >
-        {model ? (
-          <>
-            <ValueTable rows={modelRow} />
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.78em] text-dim">
-              <span>{t("定义.nqnu.说明")}</span>
-              <span className="monospace">#{modelFrameId}</span>
-            </div>
-            <div className="mt-0.5 text-[0.78em] text-dim">{t("定义.单位.说明")}</div>
-          </>
-        ) : (
-          <div className="text-dim">{t("定义.没模型")}</div>
-        )}
-      </CollapsibleSection>
-
-      <CollapsibleSection
-        title={t("定义.当前项目")}
-        {...controlSection("项目")}
-        badge={
-          <span className="flex items-center gap-1.5">
-            {incompatibilityRow.length ? (
-              <Tag tone="warning">! {t("定义.兼容性")}</Tag>
-            ) : noAlgorithms ? (
-              <Tag tone="neutral">{t("定义.兼容性.未评估")}</Tag>
-            ) : project?.report?.length ? (
-              <Tag tone="success">✓ {t("定义.兼容性.通过")}</Tag>
+    <div className="define-workbench">
+      {incompatibilityRow.length ? <CompatibilityHint onInspect={openReport} /> : null}
+      <section className="definition-group">
+        <div className="definition-row">
+          <span className="definition-label truncate" title={t("定义.概览.模型")}>{t("定义.概览.模型")}</span>
+          <div className="definition-value">
+            <strong className="truncate" title={modelName}>{modelName}</strong>
+            {model && (model.dof !== undefined || model.actuator_count !== undefined) ? (
+              <span className="truncate text-[0.85em] text-dim" title={t("定义.nqnu.说明")}>
+                {t("定义.概览.模型数量", { nq: model.dof ?? "--", nu: model.actuator_count ?? "--" })}
+              </span>
             ) : null}
-            <span className="monospace text-[0.78em] text-dim" title={t("定义.算法数")}>
-              {project ? t("定义.算法数.短", { count: project.algorithms?.length ?? 0 }) : ""}
-            </span>
-          </span>
-        }
-      >
-        {project ? (
-          <>
-            <ValueTable rows={projectRow} />
+            {dimensionMismatch ? (
+              <span className="text-[0.85em]" style={{ color: "var(--warn)" }} title={t("定义.nqnu.说明")}>! nq≠nu</span>
+            ) : null}
+          </div>
+          <div className="definition-actions">
+            <Button size="small" {...sectionButton("选模型")}>{t("定义.概览.选模型")}</Button>
+            <Button size="small" variant="ghost" {...sectionButton("模型")}>{t("定义.概览.模型详情")}</Button>
+          </div>
+        </div>
+        {modelStatusFailed ? <p className="mb-2 text-[0.85em]" role="status"><ModelState state={model?.status} /></p> : null}
+        {modelReceipt && (!modelReceipt.passed || currentSection === "选模型") ? (
+          <p className="mb-2 break-words text-[0.85em]" style={{ color: modelReceipt.passed ? "var(--ok)" : "var(--danger)" }} role="status">
+            {modelReceipt.passed ? "✓" : "✗"} {modelReceipt.description || t("日志.无说明")}
+          </p>
+        ) : null}
+        {currentSection === "模型" ? (
+          <div id={detailId} className="definition-detail">
+            {model ? (
+              <>
+                <ValueTable rows={modelRow} />
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.78em] text-dim">
+                  <span>{t("定义.nqnu.说明")}</span>
+                  <span className="monospace">#{modelFrameId}</span>
+                </div>
+                <div className="mt-0.5 text-[0.78em] text-dim">{t("定义.单位.说明")}</div>
+              </>
+            ) : (
+              <div className="text-dim">{t("定义.没模型")}</div>
+            )}
+          </div>
+        ) : null}
+        {currentSection === "选模型" ? (
+          <div id={detailId} className="definition-detail">
+            <div className="workbench-tabs mb-2">
+              <button type="button" className="workbench-tab" aria-pressed={!pickByPath} onClick={() => setPickByPath(false)}>{t("定义.概览.模型库")}</button>
+              <button type="button" className="workbench-tab" aria-pressed={pickByPath} onClick={() => setPickByPath(true)}>{t("定义.概览.按路径")}</button>
+            </div>
+            {pickByPath ? (
+              <div className="space-y-2">
+                <label className="block">
+                  <span className="text-dim">{t("定义.换模型.路径")}</span>
+                  <input
+                    className="input mt-0.5 monospace"
+                    value={path}
+                    spellCheck={false}
+                    placeholder={t("定义.换模型.例子")}
+                    onChange={(e) => setPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void submitModelChange();
+                    }}
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-dim">{t("定义.换模型.显示名")}</span>
+                  <input
+                    className="input mt-0.5"
+                    value={displayName}
+                    spellCheck={false}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void submitModelChange();
+                    }}
+                  />
+                </label>
+                <Button variant="primary" size="medium" disabled={busy || !path.trim()} title={t("定义.换模型.说明")} onPress={() => void submitModelChange()}>
+                  {busy ? "…" : t("定义.换模型.提交")}
+                </Button>
+              </div>
+            ) : (
+              <>
+                {manifest.length ? (
+                  <ul className="space-y-1">
+                    {manifest.map((item) => {
+                      const isCurrent = !!item.path && item.path === model?.current_path;
+                      return (
+                        <li key={item.id ?? item.path}>
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            className="w-full border-b"
+                            disabled={busy || isCurrent}
+                            title={isCurrent ? t("定义.资产库.带星") : t("定义.资产库.点选", { name: item.display_name ?? "?" })}
+                            onPress={() => {
+                              if (!item.path) return;
+                              void requestModelChange(item.path, item.display_name ?? "");
+                            }}
+                          >
+                            <span className="flex w-full items-center gap-2">
+                              <span className="min-w-0 flex-1 truncate text-left">
+                                {item.display_name || item.id || "?"}
+                              </span>
+                              <span className="flex-none text-[0.85em] text-dim monospace">
+                                {`${item.dof ?? "--"} DoF`}
+                              </span>
+                              <span className="hidden w-[86px] flex-none truncate text-right text-[0.8em] text-dim sm:inline">
+                                {item.license ?? ""}
+                              </span>
+                              {isCurrent ? <Tag>{t("定义.资产库.带星")}</Tag> : null}
+                            </span>
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <div className="mt-2 text-dim">{t("定义.资产库.空")}</div>
+                )}
+              </>
+            )}
+          </div>
+        ) : null}
+      </section>
 
-            {noAlgorithms ? (
-              <div className="mt-2 rounded border border-dashed px-2 py-1.5 text-[0.8em] text-dim" style={{ borderColor: "var(--border-strong)" }}>
-                <div>{t("定义.算法.未添加说明")}</div>
+      <section className="definition-group">
+        <div className="definition-row">
+          <span className="definition-label truncate" title={t("定义.概览.项目与算法")}>{t("定义.概览.项目与算法")}</span>
+          <div className="definition-value">
+            <strong className="truncate" title={projectName}>{projectName}</strong>
+            {project ? (
+              <div className="flex flex-wrap gap-x-2 text-[0.85em] text-dim">
+                {hasRobot ? (
+                  <>
+                    <span className="whitespace-nowrap">{t("定义.算法数.短", { count: project.algorithms?.length ?? 0 })}</span>
+                    {algorithmsChanged ? <span className="whitespace-nowrap" style={{ color: "var(--warn)" }}>{t("定义.算法库.待应用")}</span> : null}
+                    {project.saved === false ? <span className="whitespace-nowrap" style={{ color: "var(--warn)" }}>{t("定义.算法库.未保存")}</span> : null}
+                  </>
+                ) : (
+                  <span className="min-w-0 break-words">{t("定义.空场景.先选模型")}</span>
+                )}
               </div>
             ) : null}
+          </div>
+          <div className="definition-actions">
+            <Button size="small" {...sectionButton("算法")}>{t("定义.算法库")}</Button>
+            <Button size="small" variant="ghost" {...sectionButton("项目")}>{t("定义.概览.项目详情")}</Button>
+          </div>
+        </div>
+        {currentSection === "项目" ? (
+          <div id={detailId} className="definition-detail">
+            {project ? (
+              <>
+                <ValueTable rows={projectRow} />
 
-            {project.algorithms?.length ? (
-              <ul className="mt-2 space-y-1">
-                {project.algorithms.map((a, i) => {
-                  const name = formatValue(getField(a, "名称") ?? getField(a, "插件"));
-                  const version = formatValue(getField(a, "版本"));
-                  const incompatible = incompatibilityRow.some((row) => name && row.includes(name));
-                  return (
-                    <li key={i} className="algorithm-item">
-                      <span className="algorithm-name">{name}</span>
-                      {version !== "--" ? <span className="algorithm-version monospace text-dim">v{version}</span> : null}
-                      {getField(a, "接管控制") ? <Tag tone="emphasis">{t("定义.控盘")}</Tag> : null}
-                      {incompatible ? <Tag tone="warning">! {t("定义.算法状态.不兼容")}</Tag> : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : null}
+                {noAlgorithms ? (
+                  <div className="mt-2 rounded border border-dashed px-2 py-1.5 text-[0.8em] text-dim" style={{ borderColor: "var(--border-strong)" }}>
+                    <div>{t("定义.算法.未添加说明")}</div>
+                  </div>
+                ) : null}
 
-            <details
-              id="装配报告"
-              className="assembly-details mt-2"
-              open={reportOpen}
-              onToggle={(e) => setReportOpen(e.currentTarget.open)}
-            >
-              <summary>{t("定义.装配报告")}（{project.report?.length ?? 0}）</summary>
-              {project.report?.length ? (
-                <ul className="mt-1 space-y-0.5 monospace text-[0.82em]">
-                  {project.report.map((row, i) => (
-                    <li key={i} className="break-all">
-                      {row}
-                    </li>
-                  ))}
+                {project.algorithms?.length ? (
+                  <ul className="mt-2 space-y-1">
+                    {project.algorithms.map((a, i) => {
+                      const name = formatValue(getField(a, "名称") ?? getField(a, "插件"));
+                      const version = formatValue(getField(a, "版本"));
+                      const incompatible = incompatibilityRow.some((row) => name && row.includes(name));
+                      return (
+                        <li key={i} className="algorithm-item">
+                          <span className="algorithm-name">{name}</span>
+                          {version !== "--" ? <span className="algorithm-version monospace text-dim">v{version}</span> : null}
+                          {getField(a, "接管控制") ? <Tag tone="emphasis">{t("定义.控盘")}</Tag> : null}
+                          {incompatible ? <Tag tone="warning">! {t("定义.算法状态.不兼容")}</Tag> : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+
+                <details
+                  id="装配报告"
+                  className="assembly-details mt-2"
+                  open={reportOpen}
+                  onToggle={(e) => setReportOpen(e.currentTarget.open)}
+                >
+                  <summary>{t("定义.装配报告")}（{project.report?.length ?? 0}）</summary>
+                  {project.report?.length ? (
+                    <ul className="mt-1 space-y-0.5 monospace text-[0.82em]">
+                      {project.report.map((row, i) => (
+                        <li key={i} className="break-all">
+                          {row}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="mt-1 text-dim">{t("定义.装配报告.空")}</div>
+                  )}
+                </details>
+              </>
+            ) : (
+              <div className="text-dim">{t("定义.没项目")}</div>
+            )}
+          </div>
+        ) : null}
+        {currentSection === "算法" ? (
+          <div id={detailId} className="definition-detail">
+            <div className="text-[0.82em] text-dim">{t("定义.算法库.说明")}</div>
+            {pluginItems.length ? (
+              <>
+                <ul className="mt-2 space-y-1">
+                  {pluginItems.map((item) => {
+                    const name = item.plugin ?? "";
+                    const applied = activeSet.has(name);
+                    const selected = pendingSelection.has(name);
+                    const pendingEnable = selected && !applied;
+                    const pendingDisable = !selected && applied;
+                    const displayName = item.name || name;
+                    const technicalName = [item.group, name && name !== displayName ? name : ""].filter(Boolean).join(" · ");
+                    const incompatible = incompatibilityRow.some((row) => row.includes(displayName) || (!!name && row.includes(name)));
+                    return (
+                      <li key={name} className="border-b px-1 py-2">
+                        <label className="flex cursor-pointer items-start gap-2">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5 flex-none accent-[var(--accent)]"
+                            checked={selected}
+                            disabled={!!algorithmsBusy || connectionState !== "connected"}
+                            onChange={(e) => updateSelection(name, e.target.checked)}
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <span className="min-w-0 max-w-full truncate font-semibold" title={displayName}>{displayName}</span>
+                              {item.version ? <span className="monospace text-[0.8em] text-dim">v{item.version}</span> : null}
+                              {applied ? <Tag tone="success">{t("定义.算法库.已生效")}</Tag> : null}
+                              {pendingEnable ? <Tag tone="warning">{t("定义.算法库.待启用")}</Tag> : null}
+                              {pendingDisable ? <Tag tone="warning">{t("定义.算法库.待停用")}</Tag> : null}
+                              {incompatible ? <Tag tone="error">! {t("定义.算法状态.不兼容")}</Tag> : null}
+                            </span>
+                            <span className="mt-0.5 block truncate text-[0.8em] text-dim" title={technicalName}>
+                              {technicalName}
+                            </span>
+                          </span>
+                        </label>
+                      </li>
+                    );
+                  })}
                 </ul>
-              ) : (
-                <div className="mt-1 text-dim">{t("定义.装配报告.空")}</div>
-              )}
-            </details>
-          </>
-        ) : (
-          <div className="text-dim">{t("定义.没项目")}</div>
-        )}
-      </CollapsibleSection>
 
-      <CollapsibleSection
-        title={t("定义.控制目标")}
-        {...controlSection("控制")}
-        badge={
-          <span className="flex items-center gap-1.5">
-            <span className="monospace text-[0.78em]">{control?.joint_names?.length ?? 0} DoF</span>
-            {project?.active_controller ? <Tag tone="success">{project.active_controller}</Tag> : <Tag tone="warning">{t("定义.控制目标.无算法")}</Tag>}
-          </span>
-        }
-      >
-        {control?.joint_names?.length ? (
-          <>
-            <div className="mb-2 text-[0.8em] text-dim">
-              {t("定义.控制目标.说明")} · {t("定义.控制目标.来源", { source: control.target_source ?? "--" })}
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-[0.82em]">
-                <thead>
-                  <tr>
-                    <th className="border-b px-1 py-1 text-left font-normal text-dim">{t("定义.控制目标.关节")}</th>
-                    <th className="border-b px-1 py-1 text-right font-normal text-dim">{t("定义.控制目标.当前位置")}</th>
-                    <th className="border-b px-1 py-1 text-right font-normal text-dim">{t("定义.控制目标.目标")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {control.joint_names.map((name, i) => (
-                    <tr key={`${name}-${i}`}>
-                      <td className="border-b px-1 py-1 truncate" title={name}>{name}</td>
-                      <td className="border-b px-1 py-1 text-right monospace">{control.current_position?.[i]?.toFixed(4) ?? "--"}</td>
-                      <td className="border-b px-1 py-1 text-right">
-                        <input
-                          className="input monospace w-[7.5em] text-right"
-                          type="number"
-                          step="0.01"
-                          value={targetDraft[i] ?? ""}
-                          aria-label={`${name} ${t("定义.控制目标.目标")}`}
-                          onChange={(e) => setTargetDraft((previous) => {
-                            const updated = [...previous];
-                            updated[i] = e.target.value;
-                            return updated;
-                          })}
-                        />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <Button size="small" variant="secondary" onPress={useCurrentPosition}>{t("定义.控制目标.取当前")}</Button>
-              <Button
-                size="small"
-                variant="primary"
-                disabled={targetBusy || connectionState !== "connected" || targetDraft.length !== control.joint_names.length}
-                onPress={() => void submitControlTarget()}
-              >
-                {targetBusy ? "…" : t("定义.控制目标.应用")}
-              </Button>
-              <span className="text-[0.78em] text-dim">{control.description}</span>
-            </div>
-            {targetReceipt ? (
-              <div className="mt-1 text-[0.8em] monospace" style={{ color: targetReceipt.passed ? "var(--ok)" : "var(--danger)" }}>
-                {targetReceipt.passed ? "✓" : "✗"} {targetReceipt.description || t("日志.无说明")}
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <div className="text-dim">{t("定义.控制目标.无关节")}</div>
-        )}
-      </CollapsibleSection>
-
-      <CollapsibleSection
-        title={t("定义.资产库")}
-        {...controlSection("资产")}
-        badge={
-          assets?.count ? (
-            <Tag>{assets.count}</Tag>
-          ) : (
-            <Tag tone="notice">{t("通用.待接入")}</Tag>
-          )
-        }
-      >
-        {manifest.length ? (
-          <ul className="space-y-1">
-            {manifest.map((item) => {
-              const isCurrent = !!item.path && item.path === model?.current_path;
-              return (
-                <li key={item.id ?? item.path}>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="primary"
+                    size="small"
+                    disabled={!!algorithmsBusy || connectionState !== "connected" || !algorithmsChanged}
+                    title={t("定义.算法库.临时应用说明")}
+                    onPress={() => void submitAlgorithms(false)}
+                  >
+                    {algorithmsBusy === "应用" ? "…" : t("定义.算法库.临时应用")}
+                  </Button>
                   <Button
                     variant="secondary"
                     size="small"
-                    className="w-full"
-                    disabled={busy || isCurrent}
-                    title={isCurrent ? t("定义.资产库.带星") : t("定义.资产库.点选", { name: item.display_name ?? "?" })}
-                    onPress={() => {
-                      if (!item.path) return;
-                      void requestModelChange(item.path, item.display_name ?? "");
-                    }}
+                    disabled={
+                      !!algorithmsBusy
+                      || connectionState !== "connected"
+                      || !project?.project
+                      || (!algorithmsChanged && project.saved !== false)
+                    }
+                    title={!project?.project ? t("定义.算法库.无项目不能保存") : t("定义.算法库.保存说明")}
+                    onPress={() => void submitAlgorithms(true)}
                   >
-                    <span className="flex w-full items-center gap-2">
-                      <span className="min-w-0 flex-1 truncate text-left">
-                        {item.display_name || item.id || "?"}
-                      </span>
-                      <span className="flex-none text-[0.85em] text-dim monospace">
-                        {`${item.dof ?? "--"} DoF`}
-                      </span>
-                      <span className="hidden w-[86px] flex-none truncate text-right text-[0.8em] text-dim sm:inline">
-                        {item.license ?? ""}
-                      </span>
-                      {isCurrent ? <Tag>{t("定义.资产库.带星")}</Tag> : null}
-                    </span>
+                    {algorithmsBusy === "保存"
+                      ? "…"
+                      : algorithmsChanged
+                        ? t("定义.算法库.保存并应用")
+                        : t("定义.算法库.保存")}
                   </Button>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <div className="mt-2 text-dim">{t("定义.资产库.空")}</div>
-        )}
-      </CollapsibleSection>
+                  {algorithmsChanged ? (
+                    <Button size="small" variant="ghost" disabled={!!algorithmsBusy} onPress={() => setPendingSelection(new Set(activeOrder))}>
+                      {t("定义.算法库.恢复")}
+                    </Button>
+                  ) : null}
+                </div>
 
-      <CollapsibleSection
-        title={t("定义.算法库")}
-        {...controlSection("算法")}
-        badge={
-          <span className="flex items-center gap-1.5">
-            {algorithmsChanged ? <Tag tone="warning">{t("定义.算法库.待应用")}</Tag> : null}
-            {project?.saved === false ? <Tag tone="emphasis">{t("定义.算法库.未保存")}</Tag> : null}
-            <span className="monospace">{pluginItems.length || ""}</span>
+                <div className="mt-1.5 text-[0.8em] text-dim">
+                  {algorithmsChanged
+                    ? t("定义.算法库.待应用说明")
+                    : project?.saved === false
+                      ? t("定义.算法库.未保存说明")
+                      : t("定义.算法库.已同步说明")}
+                </div>
+                {algorithmReceipt ? (
+                  <div className="mt-1 text-[0.82em]" style={{ color: algorithmReceipt.passed ? "var(--ok)" : "var(--danger)" }}>
+                    <span className="monospace">
+                      {algorithmReceipt.passed ? "✓" : "✗"} {algorithmReceipt.description || t("日志.无说明")}
+                    </span>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="text-dim">{t("定义.算法库.空")}</div>
+            )}
+          </div>
+        ) : null}
+      </section>
+
+      <section className="definition-group">
+        <div className="definition-row">
+          <span className="definition-label truncate" title={t("定义.概览.关节目标")}>{t("定义.概览.关节目标")}</span>
+          <span className="truncate text-dim" title={jointCount ? activeController : t("定义.概览.无关节")}>
+            {jointCount
+              ? activeController ? t("定义.概览.控制器", { name: activeController }) : t("定义.控制目标.无算法")
+              : t("定义.概览.无关节")}
           </span>
-        }
-      >
-        <div className="text-[0.82em] text-dim">{t("定义.算法库.说明")}</div>
-        {pluginItems.length ? (
-          <>
-            <ul className="mt-2 space-y-1">
-              {pluginItems.map((item) => {
-                const name = item.plugin ?? "";
-                const applied = activeSet.has(name);
-                const selected = pendingSelection.has(name);
-                const pendingEnable = selected && !applied;
-                const pendingDisable = !selected && applied;
-                const displayName = item.name || name;
-                const incompatible = incompatibilityRow.some((row) => row.includes(displayName) || (!!name && row.includes(name)));
-                return (
-                  <li key={name} className="panel p-2">
-                    <label className="flex cursor-pointer items-start gap-2">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 flex-none accent-[var(--accent)]"
-                        checked={selected}
-                        disabled={!!algorithmsBusy || connectionState !== "connected"}
-                        onChange={(e) => updateSelection(name, e.target.checked)}
-                      />
-                      <span className="min-w-0 flex-1">
-                        <span className="flex flex-wrap items-center gap-1.5">
-                          <span className="break-all font-semibold">{displayName}</span>
-                          {item.version ? <span className="monospace text-[0.8em] text-dim">v{item.version}</span> : null}
-                          {applied ? <Tag tone="success">{t("定义.算法库.已生效")}</Tag> : null}
-                          {pendingEnable ? <Tag tone="warning">{t("定义.算法库.待启用")}</Tag> : null}
-                          {pendingDisable ? <Tag tone="warning">{t("定义.算法库.待停用")}</Tag> : null}
-                          {incompatible ? <Tag tone="error">! {t("定义.算法状态.不兼容")}</Tag> : null}
-                        </span>
-                        <span className="mt-0.5 block break-all text-[0.8em] text-dim">
-                          {[item.group, name && name !== displayName ? name : ""].filter(Boolean).join(" · ")}
-                        </span>
-                      </span>
-                    </label>
-                  </li>
-                );
-              })}
-            </ul>
-
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <Button
-                variant="primary"
-                size="small"
-                disabled={!!algorithmsBusy || connectionState !== "connected" || !algorithmsChanged}
-                title={t("定义.算法库.临时应用说明")}
-                onPress={() => void submitAlgorithms(false)}
-              >
-                {algorithmsBusy === "应用" ? "…" : t("定义.算法库.临时应用")}
-              </Button>
-              <Button
-                variant="secondary"
-                size="small"
-                disabled={
-                  !!algorithmsBusy
-                  || connectionState !== "connected"
-                  || !project?.project
-                  || (!algorithmsChanged && project.saved !== false)
-                }
-                title={!project?.project ? t("定义.算法库.无项目不能保存") : t("定义.算法库.保存说明")}
-                onPress={() => void submitAlgorithms(true)}
-              >
-                {algorithmsBusy === "保存"
-                  ? "…"
-                  : algorithmsChanged
-                    ? t("定义.算法库.保存并应用")
-                    : t("定义.算法库.保存")}
-              </Button>
-              {algorithmsChanged ? (
-                <Button size="small" variant="ghost" disabled={!!algorithmsBusy} onPress={() => setPendingSelection(new Set(activeOrder))}>
-                  {t("定义.算法库.恢复")}
-                </Button>
-              ) : null}
-            </div>
-
-            <div className="mt-1.5 text-[0.8em] text-dim">
-              {algorithmsChanged
-                ? t("定义.算法库.待应用说明")
-                : project?.saved === false
-                  ? t("定义.算法库.未保存说明")
-                  : t("定义.算法库.已同步说明")}
-            </div>
-            {algorithmReceipt ? (
-              <div className="mt-1 text-[0.82em]" style={{ color: algorithmReceipt.passed ? "var(--ok)" : "var(--danger)" }}>
-                <span className="monospace">
-                  {algorithmReceipt.passed ? "✓" : "✗"} {algorithmReceipt.description || t("日志.无说明")}
-                </span>
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <div className="text-dim">{t("定义.算法库.空")}</div>
-        )}
-      </CollapsibleSection>
-
-      <CollapsibleSection title={t("定义.换模型")} {...controlSection("换模型")}>
-        <div className="space-y-2">
-          <label className="block">
-            <span className="text-dim">{t("定义.换模型.路径")}</span>
-            <input
-              className="input mt-0.5 monospace"
-              value={path}
-              spellCheck={false}
-              placeholder={t("定义.换模型.例子")}
-              onChange={(e) => setPath(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void submitModelChange();
-              }}
-            />
-          </label>
-          <label className="block">
-            <span className="text-dim">{t("定义.换模型.显示名")}</span>
-            <input
-              className="input mt-0.5"
-              value={displayName}
-              spellCheck={false}
-              onChange={(e) => setDisplayName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void submitModelChange();
-              }}
-            />
-          </label>
-          <Button variant="primary" size="medium" disabled={busy || !path.trim()} title={t("定义.换模型.说明")} onPress={() => void submitModelChange()}>
-            {busy ? "…" : t("定义.换模型.提交")}
-          </Button>
-          {ReceiptBar ? (
-            <div className="text-[0.9em]" style={{ color: ReceiptBar.passed ? "var(--ok)" : "var(--danger)" }}>
-              <span className="monospace">
-                {ReceiptBar.topic}：{ReceiptBar.passed ? "ok" : "fail"} —— {ReceiptBar.description || t("日志.无说明")}
-              </span>
-            </div>
-          ) : null}
+          <div className="definition-actions">
+            <Button size="small" variant="ghost" {...sectionButton("控制")}>{t("定义.概览.编辑目标")}</Button>
+          </div>
         </div>
-      </CollapsibleSection>
+        {currentSection === "控制" ? (
+          <div id={detailId} className="definition-detail">
+            {control?.joint_names?.length ? (
+              <>
+                <div className="mb-2 text-[0.8em] text-dim">
+                  {t("定义.控制目标.说明")} · {t("定义.控制目标.来源", { source: control.target_source ?? "--" })}
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-[0.82em]">
+                    <thead>
+                      <tr>
+                        <th className="border-b px-1 py-1 text-left font-normal text-dim">{t("定义.控制目标.关节")}</th>
+                        <th className="border-b px-1 py-1 text-right font-normal text-dim">{t("定义.控制目标.当前位置")}</th>
+                        <th className="border-b px-1 py-1 text-right font-normal text-dim">{t("定义.控制目标.目标")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {control.joint_names.map((name, i) => (
+                        <tr key={`${name}-${i}`}>
+                          <td className="border-b px-1 py-1 truncate" title={name}>{name}</td>
+                          <td className="border-b px-1 py-1 text-right monospace">{control.current_position?.[i]?.toFixed(4) ?? "--"}</td>
+                          <td className="border-b px-1 py-1 text-right">
+                            <input
+                              className="input monospace w-[7.5em] text-right"
+                              type="number"
+                              step="0.01"
+                              value={targetDraft[i] ?? ""}
+                              aria-label={`${name} ${t("定义.控制目标.目标")}`}
+                              onChange={(e) => setTargetDraft((previous) => {
+                                const updated = [...previous];
+                                updated[i] = e.target.value;
+                                return updated;
+                              })}
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <Button size="small" variant="secondary" onPress={useCurrentPosition}>{t("定义.控制目标.取当前")}</Button>
+                  <Button
+                    size="small"
+                    variant="primary"
+                    disabled={targetBusy || connectionState !== "connected" || targetDraft.length !== control.joint_names.length}
+                    onPress={() => void submitControlTarget()}
+                  >
+                    {targetBusy ? "…" : t("定义.控制目标.应用")}
+                  </Button>
+                  <span className="text-[0.78em] text-dim">{control.description}</span>
+                </div>
+                {targetReceipt ? (
+                  <div className="mt-1 text-[0.8em] monospace" style={{ color: targetReceipt.passed ? "var(--ok)" : "var(--danger)" }}>
+                    {targetReceipt.passed ? "✓" : "✗"} {targetReceipt.description || t("日志.无说明")}
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="text-dim">{t("定义.控制目标.无关节")}</div>
+            )}
+          </div>
+        ) : null}
+      </section>
     </div>
   );
 }

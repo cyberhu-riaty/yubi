@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -27,6 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REFERENCE_DIRECTORY = ROOT / "ur10/experiments/legacy/outputs/results"
 REFERENCE_MODEL = ROOT / "ur10/models/ur10_extfric.xml"
 TOLERANCE_NM = 1e-5
+CONTACT_CORRECTION_TRAJECTORIES = (1, 7)
+CONTACT_CORRECTION_PAIR = ("forearm_link", "wrist_2_link")
 JOINT_NAMES = (
     "shoulder_pan_joint",
     "shoulder_lift_joint",
@@ -38,6 +41,26 @@ JOINT_NAMES = (
 # The archived result family is trajectory_0 ... trajectory_9.  Restrict the
 # names so a request cannot walk out of the configured directory.
 _FILE_PATTERN = "trajectory_*_identified_results.mat"
+_replay_lock = threading.Lock()
+_active_replay = None
+
+
+def set_replay_state(data, index: int, elapsed_s: float, duration_s: float) -> None:
+    global _active_replay
+    with _replay_lock:
+        run_id = _active_replay[1].get("run_id", "") if _active_replay is not None and _active_replay[0] is data else ""
+        _active_replay = (data, {"index": index, "elapsed_s": min(duration_s, max(0.0, elapsed_s)), "duration_s": duration_s, "run_id": run_id})
+
+
+def set_replay_run_id(data, run_id: str) -> None:
+    with _replay_lock:
+        if _active_replay is not None and _active_replay[0] is data:
+            _active_replay[1]["run_id"] = run_id
+
+
+def replay_state(data):
+    with _replay_lock:
+        return dict(_active_replay[1]) if _active_replay is not None and _active_replay[0] is data else None
 
 
 def reference_directory() -> Path:
@@ -142,6 +165,9 @@ class ReferenceTrajectory:
 
     def payload(self, include_recompute: bool = True) -> dict[str, Any]:
         series = {
+            "q_actual_rad": self.q_actual_rad,
+            "dq_actual_rad_s": self.dq_actual_rad_s,
+            "ddq_actual_rad_s2": self.ddq_actual_rad_s2,
             "measured_current_A": self.actual_current_A,
             "measured_torque_Nm": self.actual_torque_est_Nm,
             "model_torque_friction_off_Nm": self.identified_torque_friction_off_Nm,
@@ -156,6 +182,13 @@ class ReferenceTrajectory:
             series["recompute_torque_nonlinear_friction_Nm"] = self.recompute["total_torque_Nm"]
             series["recompute_current_friction_off_A"] = self.recompute["rigid_current_A"]
             series["recompute_current_nonlinear_friction_A"] = self.recompute["total_current_A"]
+            corrected = self.recompute.get("corrected_rigid_torque_Nm")
+            if corrected is not None:
+                total = corrected + self.friction_torque_Nm
+                series["corrected_torque_friction_off_Nm"] = corrected
+                series["corrected_torque_nonlinear_friction_Nm"] = total
+                series["corrected_current_friction_off_A"] = corrected / self.torque_constant_Nm_per_A
+                series["corrected_current_nonlinear_friction_A"] = total / self.torque_constant_Nm_per_A
         return {
             "index": self.index,
             "label": f"Trajectory {self.index}",
@@ -182,7 +215,7 @@ def _public_recompute(recompute: dict[str, Any] | None) -> dict[str, Any] | None
     # already live in ``series``.
     return {key: value for key, value in recompute.items()
             if key not in ("rigid_torque_Nm", "total_torque_Nm",
-                           "rigid_current_A", "total_current_A")}
+                           "rigid_current_A", "total_current_A", "corrected_rigid_torque_Nm")}
 
 
 def _array(reference: dict[str, Any], name: str, columns: int = 6) -> np.ndarray:
@@ -211,33 +244,41 @@ def _geom_label(model, geom: int) -> str:
     return f"body:{body_name}" if body_name else f"geom_{geom}"
 
 
-def _recompute(reference: dict[str, Any], q: np.ndarray, dq: np.ndarray,
+def _recompute(trajectory_index: int, reference: dict[str, Any], q: np.ndarray, dq: np.ndarray,
                ddq: np.ndarray, friction: np.ndarray, kt: np.ndarray) -> dict[str, Any]:
-    """Independent ``mj_inverse`` recompute and contact-aware comparison.
-
-    The reference arrays themselves remain the acceptance basis.  This extra
-    pass exists to expose whether a current model/MuJoCo build reproduces them;
-    trajectories 1 and 7 are known to differ only on contact-active samples.
-    """
+    """Recompute the archive comparison and the verified false-contact correction."""
     import mujoco
 
     times = np.asarray(reference["time_s"], dtype=float).reshape(-1)
     model = mujoco.MjModel.from_xml_path(str(REFERENCE_MODEL))
     data = mujoco.MjData(model)
+    corrected_body_ids = (
+        {model.body(name).id for name in CONTACT_CORRECTION_PAIR}
+        if trajectory_index in CONTACT_CORRECTION_TRAJECTORIES else set()
+    )
+    correction_rows = []
     rigid = np.empty_like(q)
     contacts = np.zeros(len(q), dtype=int)
     contact_pairs: set[str] = set()
+
+    def inverse_sample(sample_model, sample_data, index):
+        sample_data.qpos[:] = q[index]
+        sample_data.qvel[:] = dq[index]
+        sample_data.qacc[:] = ddq[index]
+        mujoco.mj_inverse(sample_model, sample_data)
+        return sample_data.qfrc_inverse
+
     for index in range(len(q)):
-        data.qpos[:] = q[index]
-        data.qvel[:] = dq[index]
-        data.qacc[:] = ddq[index]
-        mujoco.mj_inverse(model, data)
-        rigid[index] = data.qfrc_inverse
+        rigid[index] = inverse_sample(model, data, index)
         contacts[index] = int(data.ncon)
-        for contact in range(int(data.ncon)):
-            item = data.contact[contact]
-            names = [_geom_label(model, int(item.geom1)), _geom_label(model, int(item.geom2))]
+        correct_sample = False
+        for item in data.contact:
+            names = [_geom_label(model, int(geom)) for geom in item.geom]
             contact_pairs.add("-".join(sorted(names)))
+            if corrected_body_ids and item.efc_address >= 0:
+                correct_sample |= {model.geom_bodyid[geom] for geom in item.geom} == corrected_body_ids
+        if correct_sample:
+            correction_rows.append(index)
     total = rigid + friction
     diff = rigid - reference["identified_torque_friction_off_Nm"]
     per_sample = np.max(np.abs(diff), axis=1)
@@ -256,7 +297,7 @@ def _recompute(reference: dict[str, Any], q: np.ndarray, dq: np.ndarray,
         intervals.append(_interval(times, start, previous))
     worst_flat = int(np.argmax(np.abs(diff)))
     worst_sample, worst_joint = np.unravel_index(worst_flat, diff.shape)
-    return {
+    result = {
         "status": "match" if not len(bad_indices) else "contact_sensitive",
         "tolerance_nm": TOLERANCE_NM,
         "mujoco_version": mujoco.__version__,
@@ -278,6 +319,21 @@ def _recompute(reference: dict[str, Any], q: np.ndarray, dq: np.ndarray,
         "rigid_current_A": rigid / kt,
         "total_current_A": total / kt,
     }
+    if correction_rows:
+        # The original meshes are separated at the poses where their convex hulls overlap.
+        spec = mujoco.MjSpec.from_file(str(REFERENCE_MODEL))
+        spec.add_exclude(bodyname1=CONTACT_CORRECTION_PAIR[0], bodyname2=CONTACT_CORRECTION_PAIR[1])
+        corrected_model = spec.compile()
+        corrected_data = mujoco.MjData(corrected_model)
+        corrected_rigid = rigid.copy()
+        for index in correction_rows:
+            corrected_rigid[index] = inverse_sample(corrected_model, corrected_data, index)
+        result["corrected_rigid_torque_Nm"] = corrected_rigid
+        result["contact_correction"] = {
+            "excluded_body_pair": list(CONTACT_CORRECTION_PAIR),
+            "corrected_sample_count": len(correction_rows),
+        }
+    return result
 
 
 def _interval(times: np.ndarray, start: int, end: int) -> dict[str, Any]:
@@ -304,9 +360,10 @@ def _load_file(path_text: str, mtime_ns: int, include_recompute: bool) -> Refere
     kt = np.asarray(reference["torque_constant_Nm_per_A"], dtype=float).reshape(6)
     if not np.isfinite(kt).all() or np.any(kt <= 0):
         raise ValueError(f"Invalid torque constants in {path}")
-    recompute = _recompute(reference, q, dq, ddq, friction, kt) if include_recompute else None
+    index = int(reference.get("trajectory", np.array([[0]]))[0, 0])
+    recompute = _recompute(index, reference, q, dq, ddq, friction, kt) if include_recompute else None
     return ReferenceTrajectory(
-        index=int(reference.get("trajectory", np.array([[0]]))[0, 0]),
+        index=index,
         path=path,
         time_s=times,
         q_actual_rad=q,

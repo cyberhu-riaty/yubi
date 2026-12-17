@@ -57,9 +57,12 @@ class _ViewportStateSnapshot:
     """给原生 3D 与运行信息面板的线程安全数值副本。"""
 
     __slots__ = ("state", "state_sig", "time", "qpos", "qvel", "ctrl",
-                 "target_qpos", "target_qvel", "ctrlrange", "joint_names")
+                 "target_qpos", "target_qvel", "ctrlrange", "joint_names",
+                 "reference_index", "reference_run_id", "tracking_run_id",
+                 "tracking_joint_state", "tracking_joint_map", "tracking_joint_names",
+                 "actuator_torque_nm", "control_input", "simulation_time_s")
 
-    def __init__(self, snapshot, data, model) -> None:
+    def __init__(self, snapshot, data, model, run_id="", sampler=None) -> None:
         self.state = snapshot.state
         self.state_sig = snapshot.state_sig
         self.time = float(data.time)
@@ -67,10 +70,21 @@ class _ViewportStateSnapshot:
         self.qvel = data.qvel.copy()
         self.ctrl = data.ctrl.copy()
         try:
-            from trajectory_runtime import current_reference
-            self.target_qpos, self.target_qvel = current_reference(data)
+            from trajectory_runtime import current_effective_reference
+            self.target_qpos, self.target_qvel = current_effective_reference(data)
         except Exception:                                             # noqa: BLE001
             self.target_qpos, self.target_qvel = None, None
+        try:
+            from reference_replay import replay_state
+            replay = replay_state(data)
+        except Exception:                                             # noqa: BLE001
+            replay = None
+        self.reference_index = replay.get("index") if replay else None
+        self.reference_run_id = replay.get("run_id", "") if replay else ""
+        from observation_bridge import SnapshotSampler
+        self.tracking_run_id = run_id
+        for key, value in (sampler or SnapshotSampler()).fields(model, data, self.target_qpos).items():
+            setattr(self, key, value)
         self.ctrlrange = model.actuator_ctrlrange.copy()
         self.joint_names = [
             str(plugin_framework.mujoco.mj_id2name(
@@ -553,6 +567,7 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                 _device_bridge = None
 
             # 部署器：导出可带走的包（**不连真机** —— 这个软件没有传输层）
+            _deployer = None
             try:
                 import deployment_bridge as _deployment_bridge
                 _deployer = _deployment_bridge.Deployer(_publish_outlet,
@@ -728,6 +743,55 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                                   f"{type(_e).__name__}: {_e}")
                 return report
 
+            def _deployment_context():
+                """Capture the live instance's effective config at export time.
+
+                The bundle must describe this simulation (the one the user sees),
+                not whichever project a different CLI process last wrote to the
+                shared settings file.
+                """
+                if not current_project_name:
+                    return None
+                ordered: list[str] = []
+                parameters: dict[str, dict[str, float]] = {}
+                for plugin in list(plugins or []):
+                    identifier = str(getattr(plugin, "plugin_id", "") or "")
+                    if not identifier:
+                        continue
+                    ordered.append(identifier)
+                    getter = getattr(plugin, "adjustable_parameters", None)
+                    if not callable(getter):
+                        continue
+                    try:
+                        values: dict[str, float] = {}
+                        for name, info in (getter() or {}).items():
+                            raw = info.get("value") if isinstance(info, dict) else getattr(info, "value", None)
+                            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                                values[str(name)] = float(raw)
+                        if values:
+                            parameters[identifier] = values
+                    except Exception:                                  # noqa: BLE001
+                        continue
+                try:
+                    saved_document = _project.load_project(current_project_name) or None
+                except Exception:                                     # noqa: BLE001
+                    saved_document = None
+                live_model_path = str(getattr(model_applier, "current_path", "") or "")
+                if not live_model_path and isinstance(saved_document, dict):
+                    live_model_path = str(saved_document.get("model") or "")
+                return {
+                    "project": current_project_name,
+                    "model_path": live_model_path,
+                    "model_display_name": str(getattr(model_applier, "current_display_name", "") or ""),
+                    "algorithms": ordered,
+                    "parameters": parameters,
+                    "saved_project": saved_document,
+                    "saved": bool(currently_persisted),
+                }
+
+            if _deployer is not None:
+                _deployer.bind_context_provider(_deployment_context)
+
             _model_event = messages.ModelEvent(model=model, path=model_path)
             send_outlet.send(_model_event)
             _broadcast_model_event(_model_event)
@@ -809,6 +873,10 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                 )
                 if ControlTargetApplier is not None:
                     ControlTargetApplier.reset_to_current_position()
+                if _planner is not None:
+                    # Reset is a new execution segment. Never resume a queued
+                    # trajectory automatically after it.
+                    _planner.cancel_execution("复位")
                 return next((line for line in report if "重置到默认姿态" in line), "已重建当前算法")
 
             simulation_state_publisher = _simulation_control.SimulationStatePublisher(_publish_outlet)
@@ -817,6 +885,8 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                 if simulation_state_publisher is not None and gravity_applier is not None:
                     simulation_state_publisher.publish(
                         gravity_applier, float(getattr(data, "time", 0.0)), force=True)
+                if _planner is not None and gravity_applier is not None:
+                    _planner.note_simulation_running(bool(getattr(gravity_applier, "running", False)))
 
             gravity_applier = _simulation_control.GravityApplier(
                 reset_callback=_reset_pose_callback,
@@ -964,6 +1034,11 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                     dimensions = f"{arm_joints} 轴"
                     if int(model.nq) != arm_joints:
                         dimensions += f"、nq={int(model.nq)} / nu={int(model.nu)}"
+                    if arm_joints == 0:
+                        # Empty scene is not a controller-ready project; showing
+                        # "0 axes, 3 algorithms" here made first-run users think
+                        # algorithms were running without a robot.
+                        return True, f"已切换到 {display}（未选择机械臂）"
                     return True, (f"已切换到 {display}（{dimensions}、"
                                   f"{len(plugins)} 个算法、耗时 {duration_s*1000:.0f} ms）" if duration_s
                                   else f"已切换到 {display}（{dimensions}、{len(plugins)} 个算法）")
@@ -1030,7 +1105,7 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                         return
                     target = experiment.trajectory.get("target_qpos")
                     if target is not None:
-                        ControlTargetApplier.receive_target(_control_bridge.ControlTargetCommand(target=list(target)))
+                        ControlTargetApplier.accept_target(target, "实验目标")
 
                 def _prepare_experiment_trajectory_visualization(experiment) -> None:
                     """实验一加载就生成目标末端线；实际线仍由运行中的轨迹插件记录。"""
@@ -1088,6 +1163,21 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
 
             from live_tracking_bridge import LiveTrackingPublisher
             tracking_publisher = LiveTrackingPublisher(_publish_outlet)
+            from observation_bridge import ObservationBridge
+
+            def _observation_context():
+                experiment, revision, origin, _ = (experiment_runner.tracking_context()
+                    if experiment_runner is not None else (None, 0, 0., "idle"))
+                return (current_model if headless else handle.model,
+                        current_data if headless else handle.data,
+                        (gravity_applier.reset_count, revision), experiment, origin if experiment else 0.)
+
+            observation_bridge = ObservationBridge(registry, None, _observation_context)
+            registry.add_plugin(observation_bridge)
+            from reference_results import ReferenceResultBridge
+            reference_results_bridge = ReferenceResultBridge(
+                _publish_outlet, lambda: (current_data, tracking_publisher.run_id))
+            registry.add_plugin(reference_results_bridge)
 
             # 参数通道：把"插件声明了哪些可调参数"周期性发给界面（第 4 步 参数面板）
             try:
@@ -1110,6 +1200,7 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                     persist_parameters=_persist_parameters)
                     .bind(registry)
                     .bind_publisher(_publish_outlet))
+                observation_bridge.applier = applier
                 parameter_applier = applier        # `_装配项目()` 每次装配后会重绑
                 registry.add_plugin(applier)                          # 让它也收到参数消息
                 print("【参数】控制器参数面板已就绪"
@@ -1230,9 +1321,15 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                 # the plant to refresh derived actuator forces.
                 if gravity_applier is not None:
                     try:
-                        tracking_publisher.maybe_publish(
+                        published = tracking_publisher.maybe_publish(
                             model, data, experiment_runner, gravity_applier,
-                            _time.perf_counter())
+                            _time.perf_counter(),
+                            model_display_name=str(getattr(model_applier, "current_display_name", "") or ""))
+                        if published:
+                            if experiment_runner is not None and experiment_runner.run_id != tracking_publisher.run_id:
+                                experiment_runner.run_id = tracking_publisher.run_id
+                                experiment_runner.publish(force=True)
+                            observation_bridge.capture(tracking_publisher.run_id)
                     except Exception as exc:                             # noqa: BLE001
                         if not errors.get("tracking_reported"):
                             errors["tracking_reported"] = True
@@ -1241,15 +1338,14 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                 # 「记录航点」需要 `data.qpos`，只有这里拿得到 —— 所以由循环消费。
                 #   ★ 插件自己拿不到 data（那是外壳的局部变量），这是刻意的分层：
                 #     需要仿真数据的动作都在外壳里做，插件只描述"想做什么"。
-                if _planner is not None and getattr(_planner, "待记录", False):
-                    _planner.pending_records = False
+                if _planner is not None and _planner.consume_record_request():
                     try:
                         # ★ 本文件里 numpy 的别名是 `_np`（不是 `np`）—— 写错会 NameError，
                         #   而它只在使用时才暴露（这里），启动日志里表现为"记录航点失败"。
-                        _count = _planner.record_waypoint(
+                        _count, _notice = _planner.record_current_pose(
                             _np.asarray(data.qpos, dtype=float).ravel())
-                        print(f"【规划】已记录第 {_count} 个航点", flush=True)
-                        _planner.publish_waypoint_count()
+                        print(f"【规划】{_notice}（当前 {_count} 个航点）", flush=True)
+                        _planner.publish_waypoint_count(_notice)
                     except Exception as _e:                               # noqa: BLE001
                         print(f"⚠ 记录航点失败：{type(_e).__name__}: {_e}", flush=True)
 
@@ -1302,7 +1398,7 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                 # 周期性送"可调参数表"给界面（10 Hz 够了，滑杆不需要更密）
                 if parameter_publisher is not None:
                     parameter_publisher.maybe_publish(
-                        registry, float(data.time), _time.perf_counter())
+                        registry, float(data.time), _time.perf_counter(), observation_bridge)
                 # 辨识状态（5 Hz 够了：采样/辨识都是秒级过程）
                 if identification_publisher is not None:
                     identification_publisher.maybe_publish(registry, _time.perf_counter())
@@ -1354,7 +1450,8 @@ def _start_impl(config, model_path: str, window_class, plugins: list, registry, 
                     # 顺手给 3D 视口（如果有）；失败绝不影响仿真主循环
                     if state_observer is not None:
                         try:
-                            state_observer(_ViewportStateSnapshot(snapshot, data, model))
+                            state_observer(_ViewportStateSnapshot(snapshot, data, model,
+                                tracking_publisher.run_id, observation_bridge.sampler))
                         except Exception:                             # noqa: BLE001
                             pass
                     last_snapshot_model = model

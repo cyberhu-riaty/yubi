@@ -99,7 +99,9 @@ def main() -> int:
         check(declared_model.endswith("panda_mjpc/task.xml"),
              "项目模型指向 panda_mjpc/task.xml", declared_model)
         algorithm = _project.parse_algorithms(data)
-        plugin_name = [str(x.get("插件", "")) for x in algorithm]
+        # parse_algorithms() returns normalized English entries. Keep reading
+        # legacy keys only as a fallback for old callers, not as the main path.
+        plugin_name = [str(x.get("plugin") or x.get("插件") or "") for x in algorithm]
         check("panda_mjpc_port" in plugin_name, "项目声明了 MPC 插件", str(plugin_name))
     plugin_class = load_plugin_class()
     plugin = plugin_class()

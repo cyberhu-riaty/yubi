@@ -67,7 +67,13 @@ class Publisher:
             except Exception:                                        # noqa: BLE001
                 continue
         if state is None:
-            return False
+            # No plugin instance means "not enabled", not "no news". Publishing
+            # this explicitly lets the UI disable Start and point to the real
+            # configuration entry instead of leaving the last model's state up.
+            state = IdentificationState(
+                state="未启用",
+                progress="未启用：请在 定义 → 算法库 启用「参数辨识」",
+            )
         try:
             self._send(state)
             self.published_count += 1

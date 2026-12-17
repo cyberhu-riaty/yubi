@@ -19,6 +19,7 @@ parameter_identification_plugin.py —— D3 的界面后端（仿真侧）
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
@@ -40,6 +41,7 @@ if _os.path.isdir(_runtime_directory) and _runtime_directory not in _sys.path:
     _sys.path.insert(0, _runtime_directory)
 
 from parameter_identification import (                                      # noqa: E402
+    IdentificationCancelled as IdentificationCancelled,
     ParameterDefinition as ParameterDefinition,
     collect_data as collect_data,
     identify as identify,
@@ -124,6 +126,10 @@ class ParameterIdentificationPlugin:
         self.elapsed_time = 0.0
         self.log: list[str] = []
         self._thread = None
+        self._lock = threading.RLock()
+        self._job_id = 0
+        self._model_generation = 0
+        self._cancel_event: threading.Event | None = None
         self._data = None
         self._nominal_values = {}
         self._model = None
@@ -163,72 +169,191 @@ class ParameterIdentificationPlugin:
 
     def model_changed(self, path: str, model, data) -> None:
         """外壳在换模型后调用：清掉跟旧模型绑定的采样数据与结果。"""
-        self.model_path = path
-        self._data = None
-        self._nominal_values = {}
-        self._model = model
-        self.result_rows = []
-        self.fit = {}
-        self.sample_count = 0
-        self.elapsed_time = 0.0
-        self.state = "空闲"
-        self.progress = ""
-        self._refresh_parameters()
-        if self.supported:
-            self._append_log(f'模型已切换为 {os.path.basename(path)}（可辨识 '
-                     f'{len(self.identifiable_parameters)} 个连杆质量）')
-        else:
-            self._append_log(f'⚠ 模型已切换为 {os.path.basename(path)}，但{self.unsupported_reason}')
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            # An old worker must not write a late result into the new model.
+            self._model_generation += 1
+            self._job_id += 1
+            self._thread = None
+            self.model_path = path
+            self._data = None
+            self._nominal_values = {}
+            self._model = model
+            self.result_rows = []
+            self.fit = {}
+            self.sample_count = 0
+            self.elapsed_time = 0.0
+            self.state = "空闲"
+            self.progress = ""
+            self._refresh_parameters()
+            if self.supported:
+                self._append_log(f'模型已切换为 {os.path.basename(path)}（可辨识 '
+                         f'{len(self.identifiable_parameters)} 个连杆质量）')
+            else:
+                self._append_log(f'⚠ 模型已切换为 {os.path.basename(path)}，但{self.unsupported_reason}')
 
     # ------------------------------------------------------------------
     @messages.handler
     def receive_command(self, command: IdentificationCommand) -> bool:
-        action = getattr(command, "action", "空闲")
-        if action == "采样":
-            self._start_sampling(float(getattr(command, "duration", 1.0)))
-        elif action == "辨识":
-            self._start_identification()
+        action = str(getattr(command, "action", "空闲") or "").strip().lower()
+        if action in ("开始", "start", "采样", "辨识"):
+            self._start_job(float(getattr(command, "duration", 1.0)))
+        elif action in ("停止", "stop", "取消", "cancel"):
+            self.cancel_job()
         return False
 
     # ------------------------------------------------------------------
     def _append_log(self, line: str) -> None:
-        self.log.append(line)
-        if len(self.log) > 12:
-            self.log = self.log[-12:]
+        with self._lock:
+            self.log.append(line)
+            if len(self.log) > 12:
+                self.log = self.log[-12:]
         print(f'  [辨识] {line}', flush=True)
 
-    def _start_sampling(self, duration: float) -> None:
-        if self.state != "空闲":
-            return
-        if not self.model_path:
-            self._append_log("✗ 不知道模型路径，无法采样")
-            return
-        if not self.supported:
-            # ★ 表里没有这个模型 → 明说，不要假装跑一遍（见 查参数表 的说明）
-            self._append_log(f'✗ 当前模型不支持参数辨识：{self.unsupported_reason}')
-            self._append_log("  要支持它，请在 模型/辨识参数表.json 里为它加一条配置")
-            return
-        self.state = "采样中"
-        self.progress = f'正在激励采样（{duration:.1f} 秒）…'
-        try:
-            t0 = time.time()
-            self._data = collect_data(self.model_path, duration=duration)
-            self.sample_count = self._data.step_count
-            # 记下当前模型的标称值（用于对比）
-            self._nominal_values = {name: initial for name, _, initial, _ in self.identifiable_parameters}
-            self._append_log(f'✓ 采到 {self.sample_count} 步（{time.time() - t0:.1f}s）')
-            # 顺手算一个"标称模型的拟合残差"作为基线
-            self.fit["标称"] = self._fit_residual(self._nominal_values)
-            self._append_log(f"  标称参数下的拟合残差 {self.fit['标称']:.6f}")
-        except Exception as exc:                                     # noqa: BLE001
-            self._append_log(f'✗ 采样失败：{type(exc).__name__}: {exc}')
-        finally:
-            self.state = "空闲"
-            self.progress = ""
+    def _job_current(self, job_id: int, generation: int) -> bool:
+        return self._job_id == job_id and self._model_generation == generation
 
-    def _fit_residual(self, values: dict) -> float:
+    def _start_job(self, duration: float) -> None:
+        """One command starts the complete sample -> identify sequence."""
+        try:
+            duration = float(duration)
+        except (TypeError, ValueError):
+            duration = 0.0
+        with self._lock:
+            if self.state in ("采样中", "辨识中"):
+                return
+            if not math.isfinite(duration) or duration < 0.1 or duration > 3600.0:
+                self.state = "出错"
+                self.progress = "任务未开始：采样时长必须在 0.1–3600 秒之间"
+                self._append_log("✗ " + self.progress)
+                return
+            if not self.model_path:
+                self.state = "不支持"
+                self.progress = "未启用：当前模型路径未知"
+                self._append_log("✗ " + self.progress)
+                return
+            if not self.supported:
+                self.state = "不支持"
+                self.progress = self.unsupported_reason or "当前模型不支持参数辨识"
+                self._append_log(f'✗ 当前模型不支持参数辨识：{self.unsupported_reason}')
+                return
+            self._job_id += 1
+            job_id = self._job_id
+            generation = self._model_generation
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
+            self._data = None
+            self._nominal_values = {}
+            self.result_rows = []
+            self.fit = {}
+            self.sample_count = 0
+            self.elapsed_time = 0.0
+            self.log = []
+            self.state = "采样中"
+            self.progress = f'任务 #{job_id} · 采样 0.0/{duration:.1f} s'
+            self._append_log(f'任务 #{job_id} 开始：先采样 {duration:.1f} s，再辨识')
+            worker = threading.Thread(target=self._run_job, args=(job_id, duration, generation),
+                                      daemon=True, name=f"system-identification-{job_id}")
+            self._thread = worker
+            worker.start()
+
+    def cancel_job(self) -> None:
+        with self._lock:
+            if self.state not in ("采样中", "辨识中"):
+                return
+            old_job = self._job_id
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            # Invalidate callbacks and late commits from the old worker.
+            self._job_id += 1
+            self._thread = None
+            self.state = "已取消"
+            self.progress = f"已取消任务 #{old_job}"
+            self._append_log(f"⏹ 任务 #{old_job} 已取消")
+
+    def _run_job(self, job_id: int, duration: float, generation: int) -> None:
+        try:
+            cancel_event = self._cancel_event
+
+            def sample_progress(done: int, total: int, sim_time: float) -> None:
+                with self._lock:
+                    if not self._job_current(job_id, generation):
+                        return
+                    self.progress = (f"任务 #{job_id} · 采样 "
+                                     f"{min(duration, float(sim_time)):.1f}/{duration:.1f} s")
+
+            data = collect_data(self.model_path, duration=duration,
+                                progress_callback=sample_progress, cancel_event=cancel_event)
+            with self._lock:
+                if not self._job_current(job_id, generation):
+                    return
+                self._data = data
+                self.sample_count = int(getattr(data, "step_count", 0))
+                self.state = "辨识中"
+                self.progress = f"任务 #{job_id} · 拟合中…"
+            self._append_log(f'✓ 采到 {self.sample_count} 步，开始拟合')
+
+            nominal = {name: initial for name, _, initial, _ in self.identifiable_parameters}
+            nominal_fit = self._fit_residual(nominal, data)
+            with self._lock:
+                if not self._job_current(job_id, generation):
+                    return
+                self._nominal_values = nominal
+                self.fit = {"标称": float(nominal_fit)}
+            self._append_log(f"  标称参数下的拟合残差 {nominal_fit:.6f}")
+
+            parameters = [ParameterDefinition(name, target, initial, bounds[0], bounds[1])
+                          for name, target, initial, bounds in self.identifiable_parameters]
+
+            def identify_progress(iteration: int, maximum: int) -> None:
+                with self._lock:
+                    if self._job_current(job_id, generation):
+                        self.progress = f"任务 #{job_id} · 拟合 {iteration}/{maximum}"
+
+            def identify_log(line: str) -> None:
+                if self._job_current(job_id, generation):
+                    self._append_log(str(line).strip())
+
+            result = identify(data, parameters, stride=5, print_result=identify_log,
+                              progress_callback=identify_progress, cancel_event=cancel_event)
+            estimates = {name: float(v) for (name, _, _, _), v in
+                         zip(self.identifiable_parameters, result.estimates)}
+            rows = []
+            for name, _, initial, _ in self.identifiable_parameters:
+                estimate = estimates[name]
+                error = abs(estimate - initial) / max(abs(initial), 1e-9) * 100
+                rows.append((name, initial, estimate, error))
+            fitted = self._fit_residual(estimates, data)
+            with self._lock:
+                if not self._job_current(job_id, generation):
+                    return
+                self.elapsed_time = float(result.elapsed_time)
+                self.result_rows = rows
+                self.fit["辨识后"] = float(fitted)
+                self.state = "完成"
+                self.progress = f"任务 #{job_id} 完成：{len(rows)} 个参数，{self.sample_count} 步"
+                improvement = (self.fit.get("标称", 0) / max(self.fit.get("辨识后", 1e-12), 1e-12))
+                self._append_log(f'✓ 任务 #{job_id} 辨识完成：耗时 {self.elapsed_time:.1f}s')
+                self._append_log(f"  拟合残差 {self.fit.get('标称', float('nan')):.6f} → "
+                                 f"{self.fit.get('辨识后', float('nan')):.6f}（改善 {improvement:.1f}×）")
+        except IdentificationCancelled:
+            with self._lock:
+                if self._job_current(job_id, generation):
+                    self.state = "已取消"
+                    self.progress = f"已取消任务 #{job_id}"
+        except Exception as exc:                                     # noqa: BLE001
+            with self._lock:
+                if self._job_current(job_id, generation):
+                    self.state = "出错"
+                    self.progress = f"任务 #{job_id} 失败：{type(exc).__name__}: {exc}"
+            self._append_log(f'✗ 任务 #{job_id} 失败：{type(exc).__name__}: {exc}')
+
+    def _fit_residual(self, values: dict, data=None) -> float:
         """给定参数，用记录的 τ 做一步预测，返回残差范数（越小越贴合数据）。"""
-        data = self._data
+        data = data if data is not None else self._data
+        if data is None:
+            return float("inf")
         parameters = [ParameterDefinition(name, target, values.get(name, initial), bounds[0], bounds[1])
                   for name, target, initial, bounds in self.identifiable_parameters]
         try:
@@ -248,45 +373,6 @@ class ParameterIdentificationPlugin:
             squared_error += float(np.sum((d.qpos - data.qpos[k]) ** 2))
         return float(np.sqrt(squared_error / max(len(indices), 1)))
 
-    def _start_identification(self) -> None:
-        if self.state != "空闲":
-            return
-        if not self.supported:
-            self._append_log(f'✗ 当前模型不支持参数辨识：{self.unsupported_reason}')
-            return
-        if self._data is None:
-            self._append_log("✗ 还没有采样数据，先点「激励采样」")
-            return
-        self.state = "辨识中"
-        self.progress = "辨识中（后台线程）…"
-        self._thread = threading.Thread(target=self._identify_in_thread, daemon=True)
-        self._thread.start()
-
-    def _identify_in_thread(self) -> None:
-        try:
-            parameters = [ParameterDefinition(name, target, initial, bounds[0], bounds[1])
-                      for name, target, initial, bounds in self.identifiable_parameters]
-            result = identify(self._data, parameters, stride=5,
-                        print_result=lambda line: self._append_log(line.strip()))
-            self.elapsed_time = result.elapsed_time
-            estimates = {name: float(v) for (name, _, _, _), v in
-                    zip(self.identifiable_parameters, result.estimates)}
-            self.result_rows = []
-            for name, _, initial, _ in self.identifiable_parameters:
-                estimate = estimates[name]
-                error = abs(estimate - initial) / max(abs(initial), 1e-9) * 100
-                self.result_rows.append((name, initial, estimate, error))
-            self.fit["辨识后"] = self._fit_residual(estimates)
-            improvement = (self.fit.get("标称", 0) / max(self.fit.get("辨识后", 1e-12), 1e-12))
-            self._append_log(f'✓ 辨识完成：耗时 {self.elapsed_time:.1f}s')
-            self._append_log(f"  拟合残差 {self.fit.get('标称', float('nan')):.6f} → "
-                     f"{self.fit.get('辨识后', float('nan')):.6f}（改善 {improvement:.1f}×）")
-        except Exception as exc:                                     # noqa: BLE001
-            self._append_log(f'✗ 辨识失败：{type(exc).__name__}: {exc}')
-        finally:
-            self.state = "空闲"
-            self.progress = ""
-
     # ------------------------------------------------------------------
     def metrics(self) -> dict:
         return {"已采样步数": float(self.sample_count)}
@@ -298,9 +384,10 @@ class ParameterIdentificationPlugin:
 
     def state_message(self) -> IdentificationState:
         """打包给界面的状态。"""
-        return IdentificationState(state=self.state, progress=self.progress, sample_count=self.sample_count,
-                        results=list(self.result_rows), fit=dict(self.fit),
-                        elapsed_time=self.elapsed_time, log=list(self.log[-8:]))
+        with self._lock:
+            return IdentificationState(state=self.state, progress=self.progress, sample_count=self.sample_count,
+                            results=list(self.result_rows), fit=dict(self.fit),
+                            elapsed_time=self.elapsed_time, log=list(self.log[-8:]))
 
 
 def _make_model(model_path: str, parameters: list[ParameterDefinition]):

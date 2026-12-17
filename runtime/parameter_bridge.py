@@ -68,6 +68,8 @@ class ParameterTable(messages.Snapshot):
     """
 
     parameters: dict = dataclasses.field(default_factory=dict)
+    run_id: str = ""
+    outcomes: list = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -387,16 +389,17 @@ class ParameterPublisher:
         self.published_count = 0
         self.latest: dict[str, dict] = {}
 
-    def maybe_publish(self, registry, simulation_time: float, wall_time: float) -> bool:
+    def maybe_publish(self, registry, simulation_time: float, wall_time: float, observation=None) -> bool:
         if wall_time < self._next_publish:
             return False
         self._next_publish = wall_time + self._interval
         table = collect_parameters(registry)
         self.latest = table
-        if not table:
+        if not table and observation is None:
             return False                     # 没有可调参数就不发，省得界面刷空
         try:
-            self._send(ParameterTable(parameters=table))
+            self._send(ParameterTable(parameters=table, run_id=observation.run_id if observation else "",
+                                      outcomes=list(observation.outcomes) if observation else []))
             self.published_count += 1
             return True
         except Exception as exc:                                     # noqa: BLE001

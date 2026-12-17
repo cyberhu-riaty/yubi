@@ -113,6 +113,13 @@ class Publisher:
             self._last_simulation_time = simulation_time
             self._last_step_count = steps
             return False
+        if simulation_time + 1e-12 < self._last_simulation_time:
+            # Reset/model switch rewinds data.time. Re-baseline instead of
+            # publishing a negative RTF; the next sample is a valid interval.
+            self._last_time = now
+            self._last_simulation_time = simulation_time
+            self._last_step_count = steps
+            return False
         wall_delta = max(1e-9, now - self._last_time)
         simulation_delta = simulation_time - self._last_simulation_time
         step_delta = max(0, steps - self._last_step_count)

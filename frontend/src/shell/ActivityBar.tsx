@@ -4,12 +4,8 @@
  * 十一项按三组排：**流程**（定义→规划→验证→辨识→部署）、**运行**（监控/诊断/插件）、
  * **信息**（外观/帮助/关于）。图标全是**内联 SVG**（没有图标库依赖）：
  *   · 描边用 `currentColor`，所以按钮本身的 `color` 决定图标颜色 —— 换肤自动跟随
- *   · 每个按钮都是真 `<button>`，Tab 能到、有 `title`（含快捷键提示）
- *   · 当前步骤用 `aria-current="step"` + 左侧色条 + 底色三重表示（不靠颜色一种手段）
- *
- * ★ 编号只保留在 title 里（1..5 仍可跳步骤），**不再画在图标角上**：
- *   原来只有前 5 项带编号，看起来像"后 3 项不属于任务流"；统一去掉编号，
- *   组标题说明它们各自属于哪一组。
+ *   · 悬停或键盘聚焦时显示单项名称；前五步保留数字快捷键。
+ *   · 当前步骤通过 aria-current、色条和底色标识。
  */
 import type { ReactNode } from "react";
 import { FOOTER_STEPS, TASK_STEPS, RUN_STEPS, type StepId } from "./task_flow";
@@ -154,8 +150,13 @@ function Grid({
       onClick={onPress}
       aria-current={current ? "step" : undefined}
       aria-label={`${shortName} —— ${description}`}
-      title={shortcut ? `${description} (${shortcut})` : description}
-      className="activity-cell relative flex h-[46px] w-full flex-col items-center justify-center gap-0.5"
+      aria-keyshortcuts={shortcut?.toString()}
+      className="activity-cell relative flex w-full items-center justify-center"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") event.currentTarget.dataset.labelDismissed = "true";
+      }}
+      onBlur={(event) => delete event.currentTarget.dataset.labelDismissed}
+      onPointerLeave={(event) => delete event.currentTarget.dataset.labelDismissed}
       style={{
         color: current ? "var(--fg)" : "var(--fg-dim)",
         background: current ? "var(--bg-frame-on)" : "transparent",
@@ -163,24 +164,10 @@ function Grid({
       }}
     >
       <Icon name={name} />
-      {/*
-        ★ 图标下面要有**可见的短名**：只有图标 + `title` 的话，
-          ① 要悬停才知道是什么；② 页面上根本找不到"部署"这两个字
-          （`CONVENTIONS.md` 要求诚实标注未接入，标注得先能被看到）。
-          短名走 `取(步骤.名键)`，所以它跟着语言切。
-      */}
-      <span className="text-[9px] leading-none" aria-hidden="true">
+      <span className="activity-label" aria-hidden="true">
         {shortName}
       </span>
     </button>
-  );
-}
-
-function GroupTitle({ label: label }: { label: string }) {
-  return (
-    <div className="activity-group" aria-hidden="true">
-      {label}
-    </div>
   );
 }
 
@@ -203,20 +190,20 @@ export function ActivityBar({ current: current, sidebarOpen: sidebarOpen, onStep
   return (
     <nav
       aria-label={t("活动栏.标题")}
-      aria-orientation="vertical"
-      className="flex h-full w-12 flex-none flex-col justify-between overflow-hidden"
+      className="activity-rail relative flex h-full w-12 flex-none flex-col justify-between"
       style={{ background: "var(--bg-menu)", borderRight: "1px solid var(--border)" }}
     >
-      <div role="toolbar" aria-label={t("活动栏.步骤编组")} aria-orientation="vertical">
-        <GroupTitle label={t("活动栏.流程组")} />
-        {renderGroup(TASK_STEPS, 1)}
+      <div>
+        <div role="group" aria-label={t("活动栏.流程组")}>
+          {renderGroup(TASK_STEPS, 1)}
+        </div>
         <div className="activity-divider" />
-        <GroupTitle label={t("活动栏.运行组")} />
-        {renderGroup(RUN_STEPS)}
+        <div role="group" aria-label={t("活动栏.运行组")}>
+          {renderGroup(RUN_STEPS)}
+        </div>
       </div>
-      <div role="toolbar" aria-label={t("活动栏.底部编组")} aria-orientation="vertical">
+      <div role="group" aria-label={t("活动栏.信息组")}>
         <div className="activity-divider" />
-        <GroupTitle label={t("活动栏.信息组")} />
         {renderGroup(FOOTER_STEPS)}
       </div>
     </nav>

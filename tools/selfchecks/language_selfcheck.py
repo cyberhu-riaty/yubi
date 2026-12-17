@@ -153,7 +153,9 @@ def main() -> int:
         check("未知键回落到默认值（不炸）", i18n.get_text("根本不存在的键", "fallback") == "fallback")
         check("设语言拒绝乱值", i18n.set_language("klingon") is False and i18n.current_language == i18n.ZH)
         document = json.loads(read(settings_file) or "{}")
-        check("语言落进 输出/设置.json", document.get("语言") == i18n.ZH, str(document)[:80])
+        # The current settings schema stores the ASCII key (`language`); the old
+        # Chinese key is only an input compatibility fallback in i18n itself.
+        check("语言落进 输出/设置.json", document.get("language") == i18n.ZH, str(document)[:80])
 
         # ---- ③ 决定启动语言：命令行 > 环境变量 > 存档 > 默认中文 ----
         language, origin = i18n.resolve_startup_language("en")

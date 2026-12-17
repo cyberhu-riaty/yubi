@@ -122,7 +122,7 @@ export function DataTable({ columns: columns, rows: rows, emptyText: emptyText, 
               <th
                 key={i}
                 scope="col"
-                className={`border-b px-1.5 py-1 text-left font-normal text-dim whitespace-nowrap ${c.width ?? ""}`}
+                className={`border-b px-1.5 py-1 font-normal text-dim whitespace-nowrap ${c.numeric ? "text-right" : "text-left"} ${c.width ?? ""}`}
                 style={{ background: "var(--bg-table-head)" }}
               >
                 {c.title}
@@ -136,7 +136,7 @@ export function DataTable({ columns: columns, rows: rows, emptyText: emptyText, 
               {columns.map((c, i) => (
                 <td
                   key={i}
-                  className={`border-b px-1.5 py-1 align-top ${c.numeric ? "monospace text-right" : ""}`}
+                  className={`border-b px-1.5 py-1 align-top ${c.numeric ? "monospace whitespace-nowrap text-right" : ""}`}
                 >
                   {c.render ? c.render(r, index) : formatValue(r[c.key ?? ""])}
                 </td>

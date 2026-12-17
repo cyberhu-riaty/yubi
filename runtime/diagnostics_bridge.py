@@ -78,9 +78,10 @@ SUITES: tuple[tuple[str, str], ...] = (
 SUITE_TIMEOUT_SECONDS = 120.0        # 任何一项超时就判失败，别让界面永远"检查中"
 
 
-def _run_suite(script: str, package_root: str) -> tuple[bool, str, float]:
-    """跑一个检查脚本，返回 (通过?, 说明, 耗时秒)。"""
+def _run_suite(script: str, package_root: str) -> tuple[bool, str, float, str, str]:
+    """跑一个检查脚本，返回 (通过?, 说明, 耗时秒, 失败详情, 复现命令)。"""
     started_at = time.perf_counter()
+    command = f".venv/bin/python {script}"
     try:
         # ★ 不猜参数：直接跑脚本的默认行为。
         #   我第一版按脚本名猜着加 `--简`，结果 `project_selfcheck.py` 不认这个参数，
@@ -90,9 +91,11 @@ def _run_suite(script: str, package_root: str) -> tuple[bool, str, float]:
             cwd=package_root, capture_output=True, encoding="utf-8", timeout=SUITE_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return False, f'超时（>{SUITE_TIMEOUT_SECONDS:.0f}s）', time.perf_counter() - started_at
+        return (False, f'超时（>{SUITE_TIMEOUT_SECONDS:.0f}s）',
+                time.perf_counter() - started_at, f'超过 {SUITE_TIMEOUT_SECONDS:.0f} 秒仍未结束', command)
     except Exception as exc:                                         # noqa: BLE001
-        return False, f"跑不起来：{type(exc).__name__}: {exc}", time.perf_counter() - started_at
+        return (False, f"跑不起来：{type(exc).__name__}: {exc}",
+                time.perf_counter() - started_at, f"{type(exc).__name__}: {exc}", command)
 
     elapsed_time = time.perf_counter() - started_at
     passed = result.returncode == 0
@@ -109,7 +112,14 @@ def _run_suite(script: str, package_root: str) -> tuple[bool, str, float]:
         description = error_lines[-1] if error_lines else "（没有输出）"
     if len(description) > 130:
         description = description[:130] + "…"
-    return passed, description, elapsed_time
+    detail = ""
+    if not passed:
+        interesting = [line for line in lines
+                       if any(marker in line for marker in ("✗", "失败", "Traceback", "Error", "Exception", "结果"))
+                       or line.startswith(("File ", "AssertionError"))]
+        detail_lines = interesting[-12:] or lines[-12:]
+        detail = "\n".join(detail_lines)[-2400:] or (result.stderr or "")[-2400:]
+    return passed, description, elapsed_time, detail, command
 
 
 def run_all(package_root: str) -> tuple[list[dict], float]:
@@ -117,8 +127,9 @@ def run_all(package_root: str) -> tuple[list[dict], float]:
     started_at = time.perf_counter()
     output: list[dict] = []
     for name, script in SUITES:
-        passed, description, elapsed_time = _run_suite(script, package_root)
-        output.append({"名": name, "通过": passed, "说明": description, "秒": round(elapsed_time, 2)})
+        passed, description, elapsed_time, detail, command = _run_suite(script, package_root)
+        output.append({"名": name, "通过": passed, "说明": description, "秒": round(elapsed_time, 2),
+                       "details": detail, "command": command})
     return output, time.perf_counter() - started_at
 
 

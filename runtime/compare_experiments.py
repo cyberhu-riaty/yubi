@@ -31,9 +31,9 @@ def _read_curves(directory: Path) -> dict:
         result = [name for name in rows[0] if name.startswith(prefix)]
         return sorted(result, key=lambda name: int(name.rsplit("_", 1)[1]))
 
-    def matrix(prefix: str) -> list[list[float]]:
+    def matrix(prefix: str) -> list[list[float | None]]:
         names = columns(prefix)
-        return [[float(row[name]) for name in names] for row in rows]
+        return [[_finite(row.get(name)) for name in names] for row in rows]
 
     return {
         "time": [float(row["time_s"]) for row in rows],
@@ -44,18 +44,31 @@ def _read_curves(directory: Path) -> dict:
     }
 
 
+def _finite(value, scale=1.0):
+    try:
+        result = float(value) * scale
+        return result if np.isfinite(result) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _summary(metrics: dict) -> dict:
     peak = np.asarray(metrics.get("peak_abs_ctrl", []), dtype=float)
     rms = np.asarray(metrics.get("rms_ctrl", []), dtype=float)
+    peak, rms = peak[np.isfinite(peak)], rms[np.isfinite(rms)]
     return {
-        "rmse_deg": float(np.degrees(metrics.get("overall_rmse_rad", float("nan")))),
-        "max_error_deg": float(np.degrees(metrics.get("overall_max_abs_error_rad", float("nan")))),
-        "worst_joint": str(metrics.get("worst_joint_name", "—")),
-        "peak_ctrl": float(np.max(peak)) if peak.size else float("nan"),
-        "rms_ctrl": float(np.sqrt(np.mean(rms**2))) if rms.size else float("nan"),
-        "effort": float(metrics.get("control_effort_integral", float("nan"))),
-        "saturation_percent": 100.0 * float(metrics.get("control_saturation_ratio", 0.0)),
+        "rmse_deg": _finite(metrics.get("overall_rmse_rad"), 180 / np.pi),
+        "max_error_deg": _finite(metrics.get("overall_max_abs_error_rad"), 180 / np.pi),
+        "worst_joint": str(metrics.get("worst_joint_name") or "—"),
+        "peak_ctrl": _finite(peak.max()) if peak.size else None,
+        "rms_ctrl": _finite(np.sqrt(np.mean(rms**2))) if rms.size else None,
+        "effort": _finite(metrics.get("control_effort_integral")),
+        "saturation_percent": _finite(metrics.get("control_saturation_ratio"), 100),
     }
+
+
+def _cell(value, digits, suffix=""):
+    return "—" if value is None else f"{value:.{digits}f}{suffix}"
 
 
 def _write_report(output: Path, runs: list[dict]) -> None:
@@ -69,13 +82,13 @@ def _write_report(output: Path, runs: list[dict]) -> None:
         rows.append(
             "<tr>"
             f"<td>{html.escape(item['name'])}</td>"
-            f"<td>{summary['rmse_deg']:.4f}</td>"
-            f"<td>{summary['max_error_deg']:.4f}</td>"
+            f"<td>{_cell(summary['rmse_deg'], 4)}</td>"
+            f"<td>{_cell(summary['max_error_deg'], 4)}</td>"
             f"<td>{html.escape(summary['worst_joint'])}</td>"
-            f"<td>{summary['rms_ctrl']:.3f}</td>"
-            f"<td>{summary['peak_ctrl']:.3f}</td>"
-            f"<td>{summary['effort']:.3f}</td>"
-            f"<td>{summary['saturation_percent']:.2f}%</td>"
+            f"<td>{_cell(summary['rms_ctrl'], 3)}</td>"
+            f"<td>{_cell(summary['peak_ctrl'], 3)}</td>"
+            f"<td>{_cell(summary['effort'], 3)}</td>"
+            f"<td>{_cell(summary['saturation_percent'], 2, '%')}</td>"
             "</tr>")
     table_rows = "".join(rows)
     chart_payload = [{
@@ -85,15 +98,15 @@ def _write_report(output: Path, runs: list[dict]) -> None:
     document = """<!doctype html><meta charset='utf-8'><title>轨迹控制算法对比</title>
 <style>body{font:14px system-ui;margin:24px;color:#17212b}table{border-collapse:collapse;width:100%;margin:16px 0 28px}th,td{border:1px solid #d7dee5;padding:8px;text-align:right}th:first-child,td:first-child{text-align:left}canvas{width:100%;height:300px;border:1px solid #ccd4dc;margin:8px 0 24px}select{padding:5px 10px}</style>
 <h1>UR5e 多航点轨迹控制算法对比</h1>
-<p>三组实验使用相同模型、初始状态、参考轨迹、停止时间和记录频率。角度单位为 deg，控制输入单位为 Nm。</p>
-<table><thead><tr><th>算法</th><th>整体RMSE</th><th>最大误差</th><th>最大误差关节</th><th>控制RMS</th><th>峰值力矩</th><th>∫τ²dt</th><th>饱和率</th></tr></thead><tbody>__ROWS__</tbody></table>
+<p>三组实验使用相同模型、初始状态、参考轨迹、停止时间和记录频率。角度单位为 deg，控制输入为执行器原始指令，单位依模型而定。</p>
+<table><thead><tr><th>算法</th><th>整体RMSE</th><th>最大误差</th><th>最大误差关节</th><th>控制RMS</th><th>峰值输入</th><th>∫u²dt</th><th>饱和率</th></tr></thead><tbody>__ROWS__</tbody></table>
 <label>查看关节：<select id='joint'></select></label>
 <h2>参考位置（虚线）与各算法实际位置</h2><canvas id='position'></canvas>
 <h2>各算法跟踪误差</h2><canvas id='error'></canvas>
 <h2>各算法控制输入</h2><canvas id='control'></canvas>
 <script>const R=__DATA__,COL=['#1769aa','#d1495b','#2a9d8f'];
 const sel=document.getElementById('joint'),names=R[0].joint_names.length?R[0].joint_names:R[0].curves.qpos[0].map((_,i)=>`joint_${i}`);names.forEach((n,i)=>sel.add(new Option(n,i)));
-function draw(id,series){const c=document.getElementById(id),d=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*d;c.height=h*d;const x=c.getContext('2d');x.scale(d,d);const vals=series.flatMap(s=>s.y).filter(Number.isFinite);let lo=Math.min(...vals),hi=Math.max(...vals);if(!(hi>lo)){lo-=1;hi+=1}x.strokeStyle='#e1e6eb';for(let k=0;k<5;k++){let y=12+k*(h-28)/4;x.beginPath();x.moveTo(46,y);x.lineTo(w-10,y);x.stroke()}series.forEach((s,k)=>{x.strokeStyle=s.color;x.setLineDash(s.dash||[]);x.beginPath();s.y.forEach((v,i)=>{const xx=46+i*(w-58)/Math.max(1,s.y.length-1),yy=12+(hi-v)*(h-28)/(hi-lo);i?x.lineTo(xx,yy):x.moveTo(xx,yy)});x.stroke();x.setLineDash([]);x.fillStyle=s.color;x.fillText(s.name,52,18+16*k)});x.fillStyle='#52606d';x.fillText(hi.toFixed(3),2,16);x.fillText(lo.toFixed(3),2,h-10)}
+function draw(id,series){const c=document.getElementById(id),d=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*d;c.height=h*d;const x=c.getContext('2d');x.scale(d,d);const vals=series.flatMap(s=>s.y).filter(Number.isFinite);let lo=Infinity,hi=-Infinity;for(const v of vals){lo=Math.min(lo,v);hi=Math.max(hi,v)}if(!vals.length){x.fillText("—",12,18);return}if(!(hi>lo)){lo-=1;hi+=1}x.strokeStyle='#e1e6eb';for(let k=0;k<5;k++){let y=12+k*(h-28)/4;x.beginPath();x.moveTo(46,y);x.lineTo(w-10,y);x.stroke()}series.forEach((s,k)=>{x.strokeStyle=s.color;x.setLineDash(s.dash||[]);x.beginPath();let pen=false;s.y.forEach((v,i)=>{if(!Number.isFinite(v)){pen=false;return}const xx=46+i*(w-58)/Math.max(1,s.y.length-1),yy=12+(hi-v)*(h-28)/(hi-lo);pen?x.lineTo(xx,yy):x.moveTo(xx,yy);pen=true});x.stroke();x.setLineDash([]);x.fillStyle=s.color;x.fillText(s.name,52,18+16*k)});x.fillStyle='#52606d';x.fillText(hi.toFixed(3),2,16);x.fillText(lo.toFixed(3),2,h-10)}
 function refresh(){const j=+sel.value,ref=R[0].curves.qref.map(a=>a[j]);draw('position',[{name:'q_ref',y:ref,color:'#555',dash:[6,4]},...R.map((r,i)=>({name:r.name,y:r.curves.qpos.map(a=>a[j]),color:COL[i]}))]);draw('error',R.map((r,i)=>({name:r.name,y:r.curves.error.map(a=>a[j]),color:COL[i]})));draw('control',R.map((r,i)=>({name:r.name,y:r.curves.ctrl.map(a=>a[j]),color:COL[i]})))}sel.onchange=refresh;refresh();</script>"""
     document = document.replace("__ROWS__", table_rows).replace(
         "__DATA__", json.dumps(chart_payload, ensure_ascii=False, allow_nan=False))

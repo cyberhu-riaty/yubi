@@ -99,6 +99,7 @@
   body,
   #root {
     height: 100%;
+    overflow: hidden;
   }
 
   body {
@@ -405,8 +406,11 @@
     opacity: 0.9;
   }
 
-  /* 活动栏：统一分组；编号只留在 title 里 */
+  .activity-rail {
+    z-index: 10;
+  }
   .activity-cell {
+    height: clamp(24px, calc((100dvh - 100px) / 11), 38px);
     border: 0;
     background: transparent;
     cursor: pointer;
@@ -414,54 +418,272 @@
   .activity-cell:hover {
     background: var(--bg-frame-hover) !important;
   }
-  .activity-group {
-    padding: 7px 0 2px;
-    color: var(--fg-dim);
-    font-size: 9px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    line-height: 1;
-    text-align: center;
-    user-select: none;
+  .activity-label {
+    position: absolute;
+    inset-inline-start: calc(100% + 4px);
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    z-index: 1;
+    padding: 4px 8px;
+    border-radius: var(--radius);
+    background: var(--bg-nav);
+    color: var(--fg-on-accent);
+    font-size: 0.82em;
+    white-space: nowrap;
+    pointer-events: none;
+    visibility: hidden;
+  }
+  .activity-cell:not([data-label-dismissed]):focus-visible .activity-label {
+    visibility: visible;
+  }
+  @media (hover: hover) {
+    .activity-cell:not([data-label-dismissed]):hover .activity-label {
+      visibility: visible;
+      transition: visibility 0s 120ms;
+    }
+    .activity-rail:has(.activity-cell:hover) .activity-cell:focus-visible:not(:hover) .activity-label {
+      visibility: hidden;
+    }
   }
   .activity-divider {
-    margin: 4px 6px;
+    margin: 3px 7px;
     border-top: 1px solid var(--border);
   }
 
-  /* 活动栏和页面标题固定；滚轮只在当前页面内容里消费。
-     stable 避免滚动条出现/消失时卡片左右跳动。 */
   .sidebar-scroll {
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
   }
-
-  /* “定义”页不整体滚动：区块标题固定，一次只展开一块。
-     展开内容独占剩余高度，过长时只滚动该区块内部。 */
-  .define-page-fixed {
+  .workbench-heading {
     display: flex;
-    min-height: 0;
-    height: 100%;
-    flex: 1 1 auto;
-    flex-direction: column;
+    flex: none;
+    align-items: center;
     gap: 8px;
-    overflow: hidden;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-light);
   }
-  .define-page-fixed > .section {
+  .workbench-heading h1 {
+    min-width: 0;
+    flex: 1 1 auto;
+    margin: 0;
+    font-size: 1.15em;
+    font-weight: 650;
+  }
+  .context-compact {
+    flex: none;
+    font-size: 0.78em;
+    color: var(--fg-dim);
+    white-space: nowrap;
+  }
+  .context-label,
+  .context-unavailable {
+    white-space: nowrap;
+  }
+  .workbench-content {
+    container-type: inline-size;
+    padding: 12px;
+  }
+
+  .simulation-toolbar {
+    position: relative;
+    z-index: 20;
     display: flex;
-    min-height: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+    gap: 4px 10px;
+  }
+  .workbench-brand {
+    flex: none;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .toolbar-experiment {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .toolbar-trigger {
+    display: flex;
+    min-width: 0;
+    min-height: 30px;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 6px;
+    border-radius: var(--radius);
+    cursor: pointer;
+    list-style: none;
+    white-space: nowrap;
+  }
+  .toolbar-trigger::-webkit-details-marker { display: none; }
+  .toolbar-trigger:hover,
+  details[open] > .toolbar-trigger {
+    background: var(--bg-frame-hover);
+  }
+  .toolbar-runtime {
+    display: flex;
     flex: 0 0 auto;
-    flex-direction: column;
-    overflow: hidden;
+    align-items: center;
+    gap: 7px;
+    margin-inline-start: auto;
+    white-space: nowrap;
   }
-  .define-page-fixed > .section-expanded {
-    flex: 1 1 0;
+  .toolbar-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--fg-dim);
+    font-size: 0.82em;
   }
-  .define-page-fixed > .section-expanded > .section-content {
-    min-height: 0;
+  .toolbar-state-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--fg-dim);
+  }
+  .toolbar-state-dot[data-running="true"] { background: var(--ok); }
+  .toolbar-run {
+    min-width: 7ch;
+    min-height: 32px;
+    padding: 0.45rem 0.9rem;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .toolbar-experiment-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    color: var(--fg-dim);
+    font-size: 0.78em;
+    white-space: nowrap;
+  }
+  .toolbar-popup {
+    position: absolute;
+    inset-block-start: calc(100% + 6px);
+    z-index: 7;
+    display: grid;
+    gap: 7px;
+    width: max-content;
+    min-width: min(12rem, 100%);
+    max-width: min(36rem, 100%);
+    max-height: min(70dvh, 32rem);
     overflow-y: auto;
-    overscroll-behavior: contain;
-    scrollbar-gutter: stable;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-menu);
+    box-shadow: 0 6px 18px var(--shadow);
+  }
+  .experiment-picker { inset-inline-start: 0; }
+  .settings-picker { inset-inline-end: 0; }
+  .experiment-options {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    max-height: min(48vh, 18rem);
+    overflow: auto;
+  }
+  .experiment-option,
+  .toolbar-setting {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    white-space: nowrap;
+  }
+  .experiment-option {
+    border-radius: var(--radius);
+  }
+  .experiment-option:hover,
+  .experiment-option:has(:checked) {
+    background: var(--bg-frame-hover);
+  }
+  .experiment-description {
+    min-width: 0;
+    padding: 4px 6px;
+    border-block: 1px solid var(--border-light);
+    font-size: 0.84em;
+  }
+  .experiment-description summary { cursor: pointer; }
+  .toolbar-setting { justify-content: space-between; }
+  .toolbar-caption {
+    color: var(--fg-dim);
+    font-size: 0.8em;
+    white-space: nowrap;
+  }
+
+  .definition-group {
+    border-bottom: 1px solid var(--border-light);
+  }
+  .definition-group:first-of-type {
+    border-top: 1px solid var(--border-light);
+  }
+  .definition-row {
+    display: grid;
+    grid-template-columns: minmax(5.5rem, 25%) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    min-height: 49px;
+    padding-block: 8px;
+  }
+  .definition-label {
+    color: var(--fg-dim);
+  }
+  .definition-value {
+    display: grid;
+    min-width: 0;
+    gap: 2px;
+  }
+  .definition-actions,
+  .workbench-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .definition-actions { justify-content: end; }
+  .definition-detail {
+    padding-block: 4px 10px;
+  }
+  .workbench-tabs {
+    border-bottom: 1px solid var(--border-light);
+  }
+  .workbench-tab {
+    flex: none;
+    min-height: 33px;
+    padding: 4px 8px;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .workbench-tab[aria-pressed="true"] {
+    border-color: var(--accent);
+    color: var(--fg);
+    font-weight: 600;
+  }
+  .workbench-tab:hover { background: var(--bg-frame-hover); }
+  .validate-empty {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    gap: 8px;
+    min-height: 124px;
+    padding: 14px 4px;
+    text-align: center;
+  }
+  @container (max-width: 390px) {
+    .definition-row {
+      grid-template-columns: minmax(5rem, 32%) minmax(0, 1fr);
+    }
+    .definition-actions {
+      grid-column: 2;
+      justify-content: start;
+    }
   }
 
   /* 窗口改成"左 Web / 右 3D"之后，Web 面板只有 40% 宽（约 520~760px）。
@@ -493,11 +715,10 @@
   .status-bar {
     background: var(--bg-nav);
     color: var(--fg-on-accent);
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     min-height: 26px;
     line-height: 1.6;
     white-space: nowrap;
-    overflow: hidden;
   }
   .status-bar .text-dim {
     color: inherit;
@@ -510,7 +731,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    min-width: 0;
+    flex: none;
   }
   .status-label {
     font-size: 0.9em;
@@ -837,6 +1058,6 @@
 .parameter-input:disabled { opacity: 0.5; }
 .parameter-input[data-dirty="true"] { border-color: var(--accent); background: var(--bg-frame-on); }
 .parameter-input[data-error="true"] { border-color: var(--danger); }
-.parameter-cell { display: inline-flex; align-items: center; gap: 3px; }
-.parameter-error { color: var(--danger); font-weight: 700; cursor: help; font-size: 0.9em; }
+.parameter-cell { display: inline-grid; justify-items: end; gap: 3px; }
+.parameter-error { max-width: 17ch; color: var(--danger); font-size: 0.86em; white-space: normal; text-align: start; }
 .parameter-save { color: var(--warn); font-size: 0.9em; }

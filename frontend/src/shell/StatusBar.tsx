@@ -1,12 +1,11 @@
 /**
  * StatusBar.tsx —— 底部一条，只放**运行现场最常扫的几项**：
  *
- *   物理运行状态 · 仿真时间 · 实时倍率 RTF · 指标帧率 · 连接状态
+ *   仿真时间 · 实时倍率 RTF · 指标帧率 · 连接状态
  *
  * 不放行号/编码/缩进/Prettier 这类"仿编辑器"的装饰。每一个数字都必须能追到
  * 一个真字段：
  *
- *   物理     ← `simulation.state.state`；这里只读显示，控制按钮常驻在 3D 区上方
  *   仿真时间 ← `simulation.state.simulation_time`（仿真侧 data.time），**不是**连接后的墙钟
  *   实时倍率 ← `系统.RTF` = 仿真时间增量 ÷ 墙钟增量
  *   指标帧率 ← `指标` 主题最近一秒**实测**收到的帧数（没有就是 0，不编）
@@ -38,13 +37,6 @@ export function StatusBar() {
       className="status-bar flex flex-none items-center gap-x-2.5 gap-y-0 px-2.5 text-[0.82em]"
       aria-label={t("状态栏.标题")}
     >
-      <span className="status-item" title={t("状态栏.提示.物理")}>
-        <span className="status-label">{t("状态栏.物理")}</span>
-        <span className="monospace">
-          {simulation ? t(running ? "状态栏.物理.开" : "状态栏.物理.关") : t("状态栏.物理.未知")}
-        </span>
-      </span>
-
       <Cell
         label={t("状态栏.仿真时间")}
         hint={t("状态栏.提示.仿真时间")}

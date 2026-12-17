@@ -1,0 +1,61 @@
+/* Scoped UR10 workbench. Shared chart defaults remain available to other experiments. */
+.reference-workbench { gap: 12px; font-size: 12px; --tracking-ref-model: var(--palette-1); --tracking-ref-friction: var(--danger); --tracking-ref-target: var(--ok); }
+.reference-workbench__controls { position: sticky; top: -8px; z-index: 5; display: flex; flex-direction: column; gap: 8px; padding: 10px 0; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+.reference-workbench__title-row, .reference-workbench__context, .reference-workbench__time, .reference-workbench__joint-name { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 12px; }
+.reference-workbench__title-row h2 { margin: 0; color: var(--fg); font-size: 14px; font-weight: 600; }
+.reference-workbench__context, .reference-workbench__joint-name, .reference-workbench__note { color: var(--fg-dim); font-size: 11px; }
+.reference-workbench__link { border: 0; padding: 0; color: var(--accent); background: transparent; text-align: left; font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.reference-workbench__selectors { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.reference-workbench__selectors label { display: flex; flex: 1 1 120px; min-width: 0; flex-direction: column; gap: 3px; color: var(--fg-dim); font-size: 11px; }
+.reference-workbench .live-tracking__select { width: 100%; min-height: 30px; font: inherit; color: var(--fg); }
+.reference-workbench__time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11px; }
+.reference-workbench__time>span:last-child { color: var(--fg-dim); }
+.reference-workbench__joints { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 5px; }
+.reference-workbench__joints button { min-height: 30px; padding: 4px; font-size: 12px; }
+.reference-workbench__joint-name>span:first-child { color: var(--fg); }
+.reference-workbench__charts { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.reference-workbench .live-tracking__chart { margin: 0; padding: 10px 8px 5px; }
+.reference-workbench .live-tracking__chart-title { font-size: 12px; }
+.reference-workbench .live-tracking__chart-unit, .reference-workbench .live-tracking__chart-readout { font-size: 11px; }
+.reference-workbench .live-tracking__legend { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 4px 10px; font-size: 11px; min-height: 34px; }
+.reference-workbench .live-tracking__legend-item { display: flex; min-width: 0; gap: 4px; }
+.reference-workbench .live-tracking__legend-label { overflow: hidden; text-overflow: ellipsis; }
+.reference-workbench .live-tracking__legend-value { margin-left: auto; flex: none; }
+.reference-workbench .live-tracking__legend-line { width: 14px; }
+.reference-workbench .live-tracking__legend-marker { display: none; }
+.reference-workbench__note { margin: 4px 8px 0; }
+.reference-workbench__details { border-top: 1px solid var(--border); padding: 10px 0; min-width: 0; }
+.reference-workbench__details summary { cursor: pointer; color: var(--fg); font-weight: 500; }
+.reference-workbench__details[open]>summary { margin-bottom: 10px; }
+.reference-workbench__data { scroll-margin-top: 230px; }
+.reference-workbench__data-content { color: var(--fg-dim); display: flex; flex-direction: column; gap: 8px; font-size: 11px; overflow-wrap: anywhere; }
+.reference-workbench__data-content p { margin: 0; }
+.reference-workbench__data-content dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 4px 12px; }
+.reference-workbench__data-content dd { margin: 0; color: var(--fg); user-select: text; }
+.reference-workbench__motion-controls { margin: 6px 0 10px; }
+.reference-workbench__result-menu { position: relative; flex: 0 0 auto; font-size: 11px; }
+.reference-workbench__result-menu summary { cursor: pointer; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-frame); color: var(--fg); min-height: 30px; }
+.reference-workbench__result-menu>div { position: absolute; right: 0; top: calc(100% + 4px); display: flex; flex-direction: column; width: max-content; min-width: min(11rem, 70vw); max-width: 70vw; padding: 5px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 4px 14px rgb(0 0 0 / 12%); }
+.reference-workbench__result-menu button { border: 0; padding: 8px; text-align: left; font: inherit; color: var(--fg); background: transparent; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reference-workbench__result-menu button:hover { background: var(--bg-frame); }
+.reference-workbench__result-menu button:disabled { opacity: .5; cursor: default; }
+.reference-workbench__warning { border: 0; border-left: 3px solid var(--warn); background: var(--bg-frame); color: var(--warn); padding: 8px; font: inherit; text-align: left; cursor: pointer; }
+.reference-workbench__footer { display: flex; flex-wrap: wrap; gap: 8px; color: var(--fg-dim); font-size: 11px; padding-bottom: 8px; }
+.reference-workbench__advanced { margin-top: 8px; }
+@container (max-width: 350px) { .reference-workbench .live-tracking__legend { grid-template-columns: 1fr; } .reference-workbench__context { align-items: start; } }
+@media (pointer: coarse) { .reference-workbench__joints button, .reference-workbench .live-tracking__select, .reference-workbench__result-menu summary, .reference-workbench__result-menu button { min-height: 44px; } }
+.reference-workbench__chart-actions { display: inline-flex; gap: 7px; margin-left: auto; }
+.reference-workbench__chart-actions button { border: 0; padding: 0; background: transparent; color: var(--fg-dim); font: inherit; font-size: 11px; cursor: pointer; }
+.reference-workbench__chart-actions button:disabled { opacity: .5; cursor: default; }
+@container (max-width: 440px) { .reference-workbench .live-tracking__chart-readout { order: 2; flex-basis: 100%; } }
+
+.reference-workbench .reference-workbench__joints {
+  background: var(--bg-frame); padding: 3px; gap: 2px;
+  border-radius: var(--wb-radius, 9px);
+}
+.reference-workbench__joints .live-tracking__chip { background:transparent; border:0; font-weight:600; border-radius:var(--wb-radius,7px) }
+.reference-workbench__joints .live-tracking__chip[aria-pressed=true] { color:var(--fg-on-accent); background:var(--accent); box-shadow:0 1px 3px var(--shadow) }
+.reference-workbench .reference-workbench__chart-actions button { padding:4px 8px; border-radius:var(--wb-radius,6px); color:var(--fg); background:var(--bg-frame) }
+.reference-workbench .reference-workbench__chart-actions button:hover { background:var(--bg-frame-hover) }
+.reference-workbench .live-tracking__canvas { touch-action: pan-y }
+.reference-workbench .live-tracking__chart { border-radius:var(--wb-radius,10px); box-shadow:0 2px 5px var(--shadow) }

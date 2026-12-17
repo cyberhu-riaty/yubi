@@ -1,0 +1,17 @@
+const assert=require('node:assert/strict');
+const {loadFrontendModule}=require('./frontend_test_loader.cjs');
+const {referenceColumn,subtractColumns,referenceValueRange,revealedSampleCount}=loadFrontendModule('features/live_tracking/reference_math.ts');
+const times=new Float64Array([0,.008,.016,.024]);
+assert.equal(revealedSampleCount(times,0),1);
+assert.equal(revealedSampleCount(times,.0159),2);
+assert.equal(revealedSampleCount(times,.024),4);
+assert.equal(revealedSampleCount(times,NaN),0);
+const dataset={time_s:[0,.008,.016],series:{a:[[1],[null],[5]],b:[[4],[3],[2]]}};
+const a=referenceColumn(dataset,'a',0),b=referenceColumn(dataset,'b',0),residual=subtractColumns(b,a);
+assert.equal(residual[0],3);assert(Number.isNaN(residual[1]));assert.equal(residual[2],-3);
+const r=referenceValueRange([new Float64Array([-160,284])],new Float64Array([0,1]),1);
+assert(r.min<=-160&&r.max>=284&&r.max<=400);
+assert.equal((r.max-r.min)/r.tickStep,Math.round((r.max-r.min)/r.tickStep));
+const s=referenceValueRange([new Float64Array([-10,2])],new Float64Array([0,1]),1,1,true);
+assert.equal(s.min,-s.max);
+console.log('PASS: revealed sample boundary, t=0, missing values, residual sign, stable physical scales');

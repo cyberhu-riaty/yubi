@@ -1,150 +1,70 @@
-/** Local zh/en copy for the offline reference comparison panel. */
+/** Copy for the UR10 reference workbench; values and units stay bilingual. */
 import type { LiveTrackingLocale } from "./labels";
 
-export interface ReferenceComparisonLabels {
-  title: string;
-  panelAria: string;
-  archived: string;
-  offline: string;
-  notLive: string;
-  trajectory: string;
-  joint: string;
-  torque: string;
-  current: string;
-  torqueUnit: string;
-  currentUnit: string;
-  sourceArchive: string;
-  sourceRecompute: string;
-  sourceArchiveNote: string;
-  sourceRecomputeNote: string;
-  exportCsv: string;
-  exportHint: string;
-  hoverHint: string;
-  loading: string;
-  loadFailed: string;
-  noData: string;
-  noDataHint: string;
-  rawRtdeMissing: string;
-  preprocessingNote: string;
-  recomputeMatch: string;
-  recomputeContact: string;
-  recomputeUnavailable: string;
-  recomputeSummary: (bad: string, total: string, max: string, time: string, joint: string) => string;
-  contactPairs: (pairs: string) => string;
-  badIntervals: (count: string) => string;
-  playback: (time: string, duration: string) => string;
-  sample: (index: string, total: string) => string;
-  selectorBusy: string;
-  selectorLocked: string;
-  switchFailed: string;
-  legendMeasured: string;
-  legendModelOff: string;
-  legendModelOn: string;
-  legendTarget: string;
-  legendRecomputeOff: string;
-  legendRecomputeOn: string;
-  exportFileName: (index: number, kind: string) => string;
-  sourceFile: (file: string) => string;
-  currentMode: string;
-}
-
-const zh: ReferenceComparisonLabels = {
-  title: "参考实验对比",
-  panelAria: "UR10 参考实验离线回放对比",
-  archived: "实机存档",
-  offline: "离线回放",
-  notLive: "非实时",
-  trajectory: "参考轨迹",
-  joint: "关节",
-  torque: "力矩",
-  current: "电流",
-  torqueUnit: "N·m",
-  currentUnit: "A",
-  sourceArchive: "存档参考",
-  sourceRecompute: "当前模型重算",
-  sourceArchiveNote: "曲线来自原始脚本处理后的实机参考结果；这是存档回放，不是实时采集。",
-  sourceRecomputeNote: "曲线是当前模型/MuJoCo 对同一组 q/dq/ddq 的独立重算；轨迹 1、7 的接触帧可能不同。",
-  exportCsv: "导出 CSV",
-  exportHint: "导出当前轨迹、当前物理量的逐点数值，便于离线复核。",
-  hoverHint: "悬停查看读数；播放游标在六张图上同步移动。",
-  loading: "正在读取参考数据…",
-  loadFailed: "参考数据读取失败",
-  noData: "还没有参考数据",
-  noDataHint: "请先在顶部实验下拉框加载「UR10 参考实验回放对比」。",
-  rawRtdeMissing: "原始 RTDE 记录不在当前工作区；无法从原始数据重新核对滤波、求导与裁剪。",
-  preprocessingNote: "处理流程：10 Hz 零相位滤波 + 0.25 s Savitzky–Golay 求导 + 首尾 0.5 s 裁剪。",
-  recomputeMatch: "独立重算通过（力矩 ≤ 1e-5 N·m）",
-  recomputeContact: "独立重算有接触相关差异；存档回放不受影响",
-  recomputeUnavailable: "独立重算暂不可用",
-  recomputeSummary: (bad, total, max, time, joint) =>
-    `${bad}/${total} 个采样点超过 1e-5 N·m；最大 ${max} N·m（t=${time} s，J${joint}）`,
-  contactPairs: (pairs) => `接触对：${pairs}`,
-  badIntervals: (count) => `差异区间 ${count} 段`,
-  playback: (time, duration) => `t = ${time} / ${duration} s`,
-  sample: (index, total) => `采样 ${index} / ${total}`,
-  selectorBusy: "切换中…",
-  selectorLocked: "运行中不能切换轨迹，请先暂停或复位",
-  switchFailed: "切换参考轨迹失败",
-  legendMeasured: "实测",
-  legendModelOff: "模型（无摩擦）",
-  legendModelOn: "模型＋摩擦",
-  legendTarget: "UR 目标力矩",
-  legendRecomputeOff: "重算（无摩擦）",
-  legendRecomputeOn: "重算＋摩擦",
-  exportFileName: (index, kind) => `ur10_reference_trajectory_${index}_${kind}.csv`,
-  sourceFile: (file) => `来源：${file}`,
-  currentMode: "当前模式：离线回放",
+const zh = {
+  title: "UR10 参考实验对比", panelAria: "UR10 单关节参考实验对比", archived: "实机存档回放",
+  expandChart: "放大", restoreChart: "还原", collapseChart: "收起", showChart: "展开",
+  trajectory: "轨迹", trajectoryOption: (n: number) => `轨迹 ${n}`, source: "预测来源",
+  sourceArchive: "参考存档", sourceRecompute: "当前模型重算", sourceCorrected: "接触修正重算", results: "结果",
+  exportSlice: "保存已播放片段", exportFull: "保存完整结果", openResults: "打开结果目录",
+  exporting: "正在保存结果…", saved: "结果已保存", details: "数据与校验", advanced: "高级信息",
+  torque: "力矩对比", current: "电流对比", residual: "模型力矩残差",
+  torqueUnit: "N·m", currentUnit: "A", legendEstimated: "电流估算", legendMeasured: "实测电流",
+  legendModelOff: "无摩擦", legendModelOn: "含摩擦", legendTarget: "UR 目标",
+  residualOff: "无摩擦−估算", residualOn: "含摩擦−估算",
+  residualNote: "残差 = 模型预测 − 电流估算力矩", motion: "运动学参数", position: "关节位置",
+  velocity: "关节速度", acceleration: "关节加速度", friction: "摩擦模型项", referenceRecord: "参考记录",
+  jointSelection: "选择观察关节", jointNames: ["基座旋转", "肩关节", "肘关节", "腕关节 1", "腕关节 2", "腕关节 3"],
+  revealNote: "仅显示已播放片段", hoverHint: "悬停查看已播放采样点；机器人继续回放。",
+  playback: (t: string, d: string) => `t = ${t} / ${d} s`, sample: (n: string, total: string) => `采样 ${n} / ${total}`,
+  loading: "正在读取并同步参考数据…", loadFailed: "参考数据读取失败", noData: "暂无参考数据",
+  noDataHint: "请加载 UR10 参考实验回放对比。", selectorLocked: "请先暂停，再切换轨迹",
+  switchFailed: "切换参考轨迹失败", retrySwitch: "重试切换", recomputeMatch: "重算通过", recomputeContact: "原模型重算有差异",
+  recomputeUnavailable: "重算不可用", recomputeWarning: (max: string) => `当前重算与存档有差异，最大 ${max} N·m`,
+  recomputeSummary: (bad: string, total: string, max: string, time: string, joint: string) =>
+    `${bad}/${total} 点超过 1e-5 N·m；最大 ${max} N·m（t=${time} s，J${joint}）`,
+  contactPairs: (s: string) => `接触对：${s}`, sourceFile: (s: string) => `来源：${s}`,
+  archiveNote: "存档预测与参考 Python 图同源；力矩基准由实测电流乘 Kt 估算。",
+  recomputeNote: "使用当前模型对同一组 q/dq/ddq 重算；加入摩擦的是模型预测项。",
+  correctedStatus: "已修正误判接触",
+  correctedNote: (count: number) => `仅排除前臂与腕部 2 的误判接触并重算 ${count} 个采样点。`,
+  preprocessingNote: "预处理：10 Hz 零相位滤波、0.25 s Savitzky–Golay 求导、首尾 0.5 s 裁剪。",
+  rawRtdeMissing: "回放使用原实验已处理的实机 MAT。",
+  sourceFileLabel: "数据文件", model: "重算模型", version: "MuJoCo 版本", kt: "Kt（N·m/A）",
+  completedHint: "回放完成，完整曲线已保留。", disconnected: "后端已断开，保留最后确认片段。",
+  exportFailed: "保存结果失败", openFailed: "打开目录失败", pauseHint: "运行、暂停和复位使用顶部工具栏。",
 };
-
+export type ReferenceComparisonLabels = typeof zh;
 const en: ReferenceComparisonLabels = {
-  title: "Reference experiment",
-  panelAria: "UR10 reference experiment offline playback comparison",
-  archived: "Archived real data",
-  offline: "Offline replay",
-  notLive: "Not live",
-  trajectory: "Trajectory",
-  joint: "Joint",
-  torque: "Torque",
-  current: "Current",
-  torqueUnit: "N·m",
-  currentUnit: "A",
-  sourceArchive: "Archived reference",
-  sourceRecompute: "Current model recompute",
-  sourceArchiveNote: "Curves come from the processed real-machine reference results; this is archived replay, not live acquisition.",
-  sourceRecomputeNote: "Curves are an independent recompute from the same q/dq/ddq. Contact frames in trajectories 1 and 7 may differ.",
-  exportCsv: "Export CSV",
-  exportHint: "Export the current trajectory and quantity as point values for offline checks.",
-  hoverHint: "Hover for readouts; the playback cursor moves across all six charts.",
-  loading: "Loading reference data…",
-  loadFailed: "Could not load the reference data",
-  noData: "No reference data yet",
-  noDataHint: "Load “UR10 reference experiment replay” from the experiment selector first.",
-  rawRtdeMissing: "Raw RTDE recordings are not in this workspace; filtering, differentiation and trimming cannot be re-checked from raw data.",
-  preprocessingNote: "Processing: 10 Hz zero-phase filter + 0.25 s Savitzky–Golay derivative + 0.5 s trim on both ends.",
-  recomputeMatch: "Independent recompute passes (torque ≤ 1e-5 N·m)",
-  recomputeContact: "Independent recompute has contact-related differences; archived replay is unaffected",
-  recomputeUnavailable: "Independent recompute unavailable",
-  recomputeSummary: (bad, total, max, time, joint) =>
-    `${bad}/${total} samples exceed 1e-5 N·m; worst ${max} N·m (t=${time} s, J${joint})`,
-  contactPairs: (pairs) => `Contact pairs: ${pairs}`,
-  badIntervals: (count) => `${count} difference interval(s)`,
-  playback: (time, duration) => `t = ${time} / ${duration} s`,
-  sample: (index, total) => `sample ${index} / ${total}`,
-  selectorBusy: "Switching…",
-  selectorLocked: "Cannot switch while running; pause or reset first",
-  switchFailed: "Could not switch the reference trajectory",
-  legendMeasured: "Measured",
-  legendModelOff: "Model (friction off)",
-  legendModelOn: "Model + friction",
-  legendTarget: "UR target moment",
-  legendRecomputeOff: "Recompute (friction off)",
-  legendRecomputeOn: "Recompute + friction",
-  exportFileName: (index, kind) => `ur10_reference_trajectory_${index}_${kind}.csv`,
-  sourceFile: (file) => `Source: ${file}`,
-  currentMode: "Mode: offline replay",
+  title: "UR10 reference comparison", panelAria: "UR10 single-joint reference comparison", archived: "Archived real-data replay",
+  expandChart: "Enlarge", restoreChart: "Restore", collapseChart: "Collapse", showChart: "Expand",
+  trajectory: "Trajectory", trajectoryOption: n => `Trajectory ${n}`, source: "Prediction source",
+  sourceArchive: "Reference archive", sourceRecompute: "Current model", sourceCorrected: "Contact-corrected model", results: "Results",
+  exportSlice: "Save played segment", exportFull: "Save full results", openResults: "Open results folder",
+  exporting: "Saving results…", saved: "Results saved", details: "Data and validation", advanced: "Advanced information",
+  torque: "Torque comparison", current: "Current comparison", residual: "Model torque residual",
+  torqueUnit: "N·m", currentUnit: "A", legendEstimated: "Current estimate", legendMeasured: "Measured current",
+  legendModelOff: "Friction off", legendModelOn: "With friction", legendTarget: "UR target",
+  residualOff: "Off − estimate", residualOn: "With − estimate",
+  residualNote: "Residual = model prediction − current-based torque estimate", motion: "Kinematics", position: "Joint position",
+  velocity: "Joint velocity", acceleration: "Joint acceleration", friction: "Friction model term", referenceRecord: "Reference record",
+  jointSelection: "Select joint", jointNames: ["Base rotation", "Shoulder", "Elbow", "Wrist 1", "Wrist 2", "Wrist 3"],
+  revealNote: "Played segment only", hoverHint: "Hover over revealed samples; replay continues.",
+  playback: (t,d) => `t = ${t} / ${d} s`, sample: (n,total) => `Sample ${n} / ${total}`,
+  loading: "Loading and synchronizing reference data…", loadFailed: "Reference data failed to load", noData: "No reference data",
+  noDataHint: "Load the UR10 reference replay experiment.", selectorLocked: "Pause before changing trajectories",
+  switchFailed: "Could not switch trajectory", retrySwitch: "Retry switch", recomputeMatch: "Recompute passes", recomputeContact: "Uncorrected recompute differs",
+  recomputeUnavailable: "Recompute unavailable", recomputeWarning: max => `Current recompute differs from archive; max ${max} N·m`,
+  recomputeSummary: (bad,total,max,time,joint) => `${bad}/${total} points exceed 1e-5 N·m; max ${max} N·m (t=${time} s, J${joint})`,
+  contactPairs: s => `Contact pairs: ${s}`, sourceFile: s => `Source: ${s}`,
+  archiveNote: "Archive predictions share the Python reference source. Torque is estimated from measured current × Kt.",
+  recomputeNote: "The current model recomputes the same q/dq/ddq; friction is added to model predictions.",
+  correctedStatus: "False contacts corrected",
+  correctedNote: count => `${count} samples were recomputed with only the false forearm–wrist 2 contact excluded.`,
+  preprocessingNote: "Processing: 10 Hz zero-phase filter, 0.25 s Savitzky–Golay differentiation, 0.5 s end trims.",
+  rawRtdeMissing: "Replay uses the processed real-machine MAT files from the original experiment.",
+  sourceFileLabel: "Data file", model: "Recompute model", version: "MuJoCo version", kt: "Kt (N·m/A)",
+  completedHint: "Replay complete; full curves retained.", disconnected: "Backend disconnected; last confirmed segment retained.",
+  exportFailed: "Could not save results", openFailed: "Could not open folder", pauseHint: "Use the top toolbar to run, pause or reset.",
 };
-
-export const referenceComparisonLabels: Record<LiveTrackingLocale, ReferenceComparisonLabels> = {
-  zh,
-  en,
-};
+export const referenceComparisonLabels: Record<LiveTrackingLocale, ReferenceComparisonLabels> = { zh, en };

@@ -9,21 +9,17 @@
 import { useStore as useStore } from "../data/store";
 import { useTranslation } from "../views/i18n";
 
-export function ContextBar() {
+export function ContextBar({ compact = false }: { compact?: boolean }) {
   const t = useTranslation();
   const project = useStore((s) => s.project.data);
   const model = useStore((s) => s.model.data);
-  const experiment = useStore((s) => s.experiment.data);
 
   const projectName = project?.project || "--";
   const modelName = model?.current_display_name || model?.current_path || "--";
 
   return (
-    <div className="context-bar" aria-label={t("侧栏.上下文")}>
-      <span className="context-item" title={`${t("状态栏.实验")}：${experiment?.name || "--"}`}>
-        <span className="context-label">{t("状态栏.实验")}</span>
-        <span className="truncate">{experiment?.name || "--"}</span>
-      </span>
+    <div className={compact ? "context-compact" : "context-bar"} aria-label={t("侧栏.上下文")}>
+      {!compact ? <>
       <span className="context-item" title={`${t("状态栏.项目")}：${projectName}`}>
         <span className="context-label">{t("状态栏.项目")}</span>
         <span className="truncate">{projectName}</span>
@@ -32,6 +28,7 @@ export function ContextBar() {
         <span className="context-label">{t("状态栏.模型")}</span>
         <span className="truncate">{modelName}</span>
       </span>
+      </> : null}
       <span className="context-item" title={t("状态栏.提示.真机")}>
         <span className="context-label">{t("状态栏.真机")}</span>
         <span className="context-unavailable">{t("状态栏.真机.未接入")}</span>

@@ -10,7 +10,16 @@ import { Tag } from "../components/Badge";
 import { Button } from "../components/Button";
 import { themes } from "@generated/themes";
 import { setTheme, useTheme } from "../generated/appearance";
-import { getLanguage, setLanguage, languageNames, useTranslation } from "./i18n";
+import { getLanguage, setLanguage, languageNames, useTranslation, type TranslationKey } from "./i18n";
+
+const THEME_TEXT: Record<string, { name: TranslationKey; description: TranslationKey }> = {
+  minimal: { name: "外观.主题.minimal.名", description: "外观.主题.minimal.说明" },
+  modern_dark: { name: "外观.主题.modern_dark.名", description: "外观.主题.modern_dark.说明" },
+  blueprint: { name: "外观.主题.blueprint.名", description: "外观.主题.blueprint.说明" },
+  warm_night: { name: "外观.主题.warm_night.名", description: "外观.主题.warm_night.说明" },
+  mission_control: { name: "外观.主题.mission_control.名", description: "外观.主题.mission_control.说明" },
+  workbench: { name: "外观.主题.workbench.名", description: "外观.主题.workbench.说明" },
+};
 
 export function AppearanceView() {
   const t = useTranslation();
@@ -23,6 +32,9 @@ export function AppearanceView() {
         <ul className="space-y-1">
           {themes.map((s) => {
             const selected = s.id === current;
+            const localized = THEME_TEXT[s.id];
+            const name = localized ? t(localized.name) : s.name;
+            const description = localized ? t(localized.description) : s.description;
             return (
               <li key={s.id}>
                 <Button
@@ -35,11 +47,11 @@ export function AppearanceView() {
                   <span className="flex w-full min-w-0 items-start gap-2 whitespace-normal text-left">
                     <span className="flex min-w-0 flex-1 flex-col items-start">
                       <span className="flex flex-wrap items-center gap-1.5">
-                        <span className="break-all">{s.name}</span>
-                        <span className="text-[0.85em] text-dim break-all">{s.englishName}</span>
+                        <span className="max-w-full truncate" title={name}>{name}</span>
+                        <span className="max-w-full truncate text-[0.85em] text-dim" title={s.englishName}>{s.id}</span>
                         {selected ? <Tag tone="success">✓ {t("外观.当前")}</Tag> : null}
                       </span>
-                      <span className="text-[0.85em] text-dim">{s.description}</span>
+                      <span className="text-[0.85em] text-dim">{description}</span>
                     </span>
                     <span className="theme-preview" data-theme={s.id} aria-hidden="true">
                       <span className="theme-preview-bar" />

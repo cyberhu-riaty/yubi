@@ -20,7 +20,8 @@ import { Button } from "../components/Button";
 import { commands, useStore } from "../data/store";
 import { finishCommand, recordCommandStart } from "../data/logs";
 import { ValueTable, type ValueRow } from "../components/DataTable";
-import { connectionTranslationKeys, useTranslation } from "./i18n";
+import { PathValue } from "../components/PathValue";
+import { useTranslation } from "./i18n";
 
 export function DeploymentView() {
   const t = useTranslation();
@@ -29,21 +30,17 @@ export function DeploymentView() {
   const connection = useStore((s) => s.connection);
   const [busy, setBusy] = useState(false);
   const canSend = connection === "connected";
-  const algorithms = (project?.algorithms ?? []).map((a) => {
-    const name = String(a["name"] ?? a["插件"] ?? "");
-    const version = a["version"] === undefined ? "" : ` v${String(a["version"])}`;
-    return `${name}${version}`;
-  });
 
   const exporting = state?.state === "导出中";
   const succeeded = state?.state === "✓ 完成";
   const failed = state?.state === "✗ 失败";
+  const hasTemporaryChanges = project?.saved === false;
 
-  const exportData = async () => {
+  const exportData = async (mode?: "current" | "saved") => {
     setBusy(true);
     try {
       const startedAt = recordCommandStart();
-      finishCommand("命令.部署", await commands.exportDeployment(), startedAt, { module: "部署" });
+      finishCommand("命令.部署", await commands.exportDeployment(mode), startedAt, { module: "部署" });
     } finally {
       setBusy(false);
     }
@@ -66,7 +63,9 @@ export function DeploymentView() {
         <div className="deployment-status" role="status">
           <span className="deployment-status-item">
             <span className="text-dim">{t("部署.后端连接")}</span>
-            <Tag tone={canSend ? "success" : "error"}>{t(connectionTranslationKeys[connection])}</Tag>
+            <Tag tone={canSend ? "success" : "error"}>
+              {canSend ? t("部署.模拟设备已连接") : t("部署.模拟设备未连接")}
+            </Tag>
           </span>
           <span className="deployment-status-item">
             <span className="text-dim">{t("部署.真机状态")}</span>
@@ -77,14 +76,36 @@ export function DeploymentView() {
           {t("部署.没有连接")}
         </p>
 
-        <div className="mt-2 flex items-center gap-2">
-          <Button variant="primary" disabled={busy || exporting || !canSend} title={t("部署.说明")} onPress={() => void exportData()}>
-            {exporting ? t("部署.导出中") : t("部署.导出")}
-          </Button>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {hasTemporaryChanges ? (
+            <>
+              <Button variant="primary" disabled={busy || exporting || !canSend || !project?.project}
+                      title={t("部署.临时改动说明")} onPress={() => void exportData("current")}>
+                {exporting ? t("部署.导出中") : t("部署.导出当前")}
+              </Button>
+              <Button variant="secondary" disabled={busy || exporting || !canSend || !project?.project}
+                      title={t("部署.已保存说明")} onPress={() => void exportData("saved")}>
+                {t("部署.导出已保存")}
+              </Button>
+            </>
+          ) : (
+            <Button variant="primary" disabled={busy || exporting || !canSend || !project?.project}
+                    title={t("部署.说明")} onPress={() => void exportData()}>
+              {exporting ? t("部署.导出中") : t("部署.导出")}
+            </Button>
+          )}
           <span className="text-[0.85em] text-dim">
             {`${t("部署.项目")}: ${project?.project || t("通用.无")}`}
           </span>
         </div>
+        {hasTemporaryChanges ? (
+          <p className="mt-1 text-[0.82em]" style={{ color: "var(--warn)" }} role="status">
+            {t("部署.临时改动说明")}
+          </p>
+        ) : null}
+        {!project?.project ? (
+          <p className="mt-1 text-[0.82em] text-dim">{t("部署.先选项目")}</p>
+        ) : null}
 
         {state?.errors ? (
           <div className="mt-2 text-[0.85em]" style={{ color: "var(--warn)" }}>
@@ -95,23 +116,31 @@ export function DeploymentView() {
         {succeeded && state?.manifest?.length ? (
           <div className="mt-2">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[0.82em] text-dim">
-              <span>{`${t("部署.项目")}: ${project?.project || t("通用.无")}`}</span>
-              <span>{`${t("状态栏.模型")}: ${project?.model_display_name || t("通用.无")}`}</span>
-              <span>{`${t("定义.算法数")}: ${project?.algorithms?.length ?? 0}`}</span>
+              <span>{`${t("部署.项目")}: ${state.project || t("通用.无")}`}</span>
+              <span>{`${t("状态栏.模型")}: ${state.model_display_name || state.model || t("通用.无")}`}</span>
+              <span>{`${t("定义.算法数")}: ${state.algorithms?.length ?? 0}`}</span>
+              <span>{`${t("部署.导出内容")}: ${state.export_mode === "saved" ? t("部署.已保存版本") : t("部署.当前生效")}`}</span>
               <span>{`${t("部署.总大小")}: ${((state.bytes ?? 0) / 1024).toFixed(1)} KB`}</span>
             </div>
             <div className="mt-0.5 break-words text-[0.82em] text-dim">
-              {`${t("定义.算法组")}: ${algorithms.length ? algorithms.join(" · ") : t("通用.无")}`}
+              {`${t("定义.算法组")}: ${state.algorithms?.length ? state.algorithms.join(" · ") : t("通用.无")}`}
             </div>
+            {state.revision ? (
+              <div className="mt-0.5 break-all text-[0.78em] text-dim" title={state.revision}>
+                {`${t("部署.包版本")}: ${state.revision.slice(0, 16)}…`}
+              </div>
+            ) : null}
             <p className="mt-1 text-[0.8em] text-dim">{t("部署.模型清单说明")}</p>
-            <div className="mt-2 text-[0.85em] text-dim">{t("部署.目录")}</div>
-            <div className="monospace break-all text-[0.85em]">{state.directory}</div>
+            <div className="mt-2 flex items-baseline justify-between gap-2 text-[0.85em]">
+              <span className="flex-none whitespace-nowrap text-dim">{t("部署.目录")}</span>
+              <PathValue path={state.directory} />
+            </div>
             <ul className="mt-1 space-y-0.5">
               {state.manifest.map((x) => (
                 <li key={x.file} className="flex items-baseline gap-1.5 text-[0.85em]">
-                  <span className="min-w-0 flex-1 truncate monospace">{x.file}</span>
-                  <span className="flex-none text-dim">{x.description}</span>
-                  <span className="w-[62px] flex-none text-right text-dim monospace">
+                  <span className="min-w-0 flex-1 truncate monospace" title={x.file}>{x.file}</span>
+                  <span className="min-w-0 max-w-[40%] truncate text-dim" title={x.description}>{x.description}</span>
+                  <span className="w-[8ch] flex-none whitespace-nowrap text-right text-dim monospace">
                     {x.bytes === undefined ? "--" : `${(x.bytes / 1024).toFixed(1)} KB`}
                   </span>
                 </li>

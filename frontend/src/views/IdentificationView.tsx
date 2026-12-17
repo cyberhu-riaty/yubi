@@ -18,6 +18,7 @@ import { Tag } from "../components/Badge";
 import { DataTable, ValueTable, NumericText, formatValue, type TableColumn, type ValueRow } from "../components/DataTable";
 import { commands, useStore } from "../data/store";
 import { finishCommand, recordCommandStart } from "../data/logs";
+import { requestStepNavigation } from "../shell/step_navigation";
 import { useTranslation } from "./i18n";
 
 /** 结果行里"名称/标称/辨识值/变化"这四个字段名跟后端一致；缺哪个就显示 `--` */
@@ -31,11 +32,13 @@ export function IdentificationView() {
   const state = identification?.state ?? "";
   const running = state.includes("采样中") || state.includes("辨识中");
   const complete = state.includes("完成");
-  const error = state.includes("失败") || state.includes("错误");
+  const error = state.includes("失败") || state.includes("错误") || state.includes("出错");
+  const notEnabled = state.includes("未启用");
+  const unsupported = state.includes("不支持");
   const canSend = connection === "connected";
 
   const exportResults = () => {
-    if (!identification) return;
+    if (!identification || !exportReady) return;
     const body = JSON.stringify(encodeServerPayload("辨识状态", identification), null, 2);
     const address = URL.createObjectURL(new Blob([body], { type: "application/json;charset=utf-8" }));
     const chain = document.createElement("a");
@@ -50,15 +53,21 @@ export function IdentificationView() {
   const [duration, setDuration] = useState("10");
   const [busy, setBusy] = useState<"开始" | "停止" | null>(null);
   const [latestReceipt, setLatestReceipt] = useState<{ passed: boolean; text: string } | null>(null);
+  const parsedDuration = Number.parseFloat(duration);
+  const durationValid = Number.isFinite(parsedDuration) && parsedDuration >= 0.1 && parsedDuration <= 3600;
+  const startBlocked = busy !== null || !canSend || !identification || running || notEnabled
+    || unsupported || !durationValid;
+  const exportReady = complete && (identification?.results?.length ?? 0) > 0;
 
   const sendCommand = async (action: "开始" | "停止") => {
+    if (action === "开始" && startBlocked) return;
+    if (action === "停止" && !running) return;
     setBusy(action);
-    const seconds = Number.parseFloat(duration);
     const topic = "命令.辨识";
     const startedAt = recordCommandStart();
     const receipt =
       action === "开始"
-        ? await commands.startIdentification(Number.isFinite(seconds) ? seconds : 10)
+        ? await commands.startIdentification(parsedDuration)
         : await commands.stopIdentification();
     const r = finishCommand(topic, receipt, startedAt, { module: "辨识" });
     setLatestReceipt({ passed: r.passed, text: `${r.topic}：${r.description || t("日志.无说明")}` });
@@ -139,11 +148,15 @@ export function IdentificationView() {
               value={duration}
               inputMode="decimal"
               onChange={(e) => setDuration(e.target.value)}
+              aria-invalid={!durationValid}
             />
           </label>
           <Button
             variant="primary"
-            disabled={busy !== null || !canSend || running}
+            disabled={startBlocked}
+            title={!identification ? t("辨识.没状态") : notEnabled ? t("辨识.未启用") : unsupported
+              ? (identification?.progress || t("辨识.模型不支持")) : !durationValid
+                ? t("辨识.时长非法") : running ? t("辨识.停止条件") : undefined}
             onPress={() => void sendCommand("开始")}
           >
             {busy === "开始" ? "…" : t("辨识.开始")}
@@ -157,12 +170,29 @@ export function IdentificationView() {
             {busy === "停止" ? "…" : t("辨识.停止")}
           </Button>
           {identification ? (
-            <Button variant="ghost" size="small" onPress={exportResults}>
+            <Button variant="ghost" size="small" disabled={!exportReady}
+                    title={exportReady ? undefined : t("辨识.导出条件")} onPress={exportResults}>
               {t("辨识.导出")}
             </Button>
           ) : null}
         </div>
         <p className="mt-1 text-[0.85em] text-dim">{t("辨识.时长说明")}</p>
+        {!durationValid ? (
+          <p className="mt-1 text-[0.85em]" style={{ color: "var(--danger)" }} role="alert">
+            {t("辨识.时长非法")}
+          </p>
+        ) : null}
+        {notEnabled || unsupported ? (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[0.85em]" role="status"
+               style={{ color: "var(--warn)" }}>
+            <span>{identification?.progress || (notEnabled ? t("辨识.未启用") : t("辨识.模型不支持"))}</span>
+            {notEnabled ? (
+              <Button variant="secondary" size="small" onPress={() => requestStepNavigation("定义")}>
+                {t("辨识.去配置")}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         {latestReceipt ? (
           <div
             className="mt-1 monospace text-[0.9em]"

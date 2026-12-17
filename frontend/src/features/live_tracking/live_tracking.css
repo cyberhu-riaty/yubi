@@ -141,7 +141,7 @@
 }
 
 .live-tracking__fact dt {
-  font-size: 10px;
+  font-size: 13px;
   color: var(--fg-dim);
   white-space: nowrap;
 }

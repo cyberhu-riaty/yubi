@@ -211,6 +211,7 @@ export function lastIndexInRange(times: Float64Array, range: TimeRange): number 
 export interface ValueRange {
   min: number;
   max: number;
+  tickStep?: number;
 }
 
 export interface ValueRangeOptions {
